@@ -1,7 +1,9 @@
 # JDRaw
 
-A lightweight native chemistry sketcher for Linux, built with Python, GTK 4, and
-libadwaita.
+A lightweight (but fairly damn functional) native chemistry sketcher for Linux, 
+built with Python, GTK 4, and libadwaita. Future versions will optimize
+visualization, image rendering for publication, and incorporate additional 
+chemoinformatic modules for data science efforts.
 
 ## Run
 
@@ -22,7 +24,7 @@ sudo apt install libopsin-java default-jre-headless
 Then launch the app:
 
 ```bash
-cd ~/MoleculeStudio
+cd ~/SPECIFIED-DIRECTORY
 python3 main.py
 ```
 
