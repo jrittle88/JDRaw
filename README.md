@@ -12,6 +12,7 @@ On Ubuntu, install the GTK Python bindings if they are not already present:
 ```bash
 sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-cairo
 sudo apt install python3-rdkit openbabel
+sudo apt install python3-gi-cairo
 ```
 
 Open Babel supplies InChI generation on Ubuntu builds of RDKit that omit InChI
@@ -20,6 +21,7 @@ support. For offline IUPAC-name input, also install OPSIN and Java:
 ```bash
 sudo apt install libopsin-java default-jre-headless
 ```
+
 
 Then launch the app:
 
