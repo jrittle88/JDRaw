@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=JDRaw
+GenericName=Molecule Sketcher
+Comment=Draw chemical structures, reaction schemes and orbital diagrams
+Exec=jdraw
+Icon=org.jdraw.JDRaw
+Terminal=false
+Categories=Science;Chemistry;
+Keywords=chemistry;molecule;structure;drawing;SMILES;
+StartupNotify=true
+StartupWMClass=org.jdraw.JDRaw

@@ -141,6 +141,30 @@ class PrecisionNavigationTests(unittest.TestCase):
         self.assertEqual((window.pan_x, window.pan_y), (12, 8))
         self.assertIsNone(window._pan_origin)
 
+    def test_mouse_wheel_zooms_around_pointer_without_editing(self):
+        window = self.window
+        molecule = window.molecule
+        molecule.add_atom("N", 100, 100)
+        before = molecule.snapshot()
+        controllers = window.canvas.observe_controllers()
+        scroll = next(controller for controller in
+                      (controllers.get_item(i) for i in range(controllers.get_n_items()))
+                      if isinstance(controller, Gtk.EventControllerScroll))
+        screen = (140.0, 90.0)
+        window._canvas_motion(None, *screen)
+        anchor = window._point(*screen)
+        scroll.emit("scroll", 0.0, -1.0)
+        self.assertAlmostEqual(window.zoom, 1.1)
+        self.assertEqual(window.zoom_label.get_text(), "110%")
+        for value, expected in zip(window._point(*screen), anchor):
+            self.assertAlmostEqual(value, expected)
+        for _ in range(30):
+            scroll.emit("scroll", 0.0, 1.0)
+        self.assertEqual(window.zoom, 0.5)
+        for value, expected in zip(window._point(*screen), anchor):
+            self.assertAlmostEqual(value, expected)
+        self.assertEqual(molecule.snapshot(), before)
+
     def test_pan_translates_rendered_content_and_preserves_sessions(self):
         window = self.window
         window.molecule.add_atom("N", 80, 80)

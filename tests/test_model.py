@@ -178,10 +178,12 @@ class MoleculeTests(unittest.TestCase):
         self.assertEqual(target.atoms[target_index].charge_layer, molecule.atoms[index].charge_layer)
         payload = json.loads(encode(selection))
         del payload["selection"]["annotations"][0]["layer"]
+        del payload["selection"]["annotations"][0]["offsets"]
         self.assertEqual(decode(json.dumps(payload).encode()).annotations[0].layer, 0)
         molecule.select_atoms({index})
         payload = json.loads(encode(copy_selection(molecule, set(), {("text", 0)})))
-        for field in ("layer", "charge_layer", "lone_pair_layer", "radical_layer"):
+        for field in ("layer", "charge_layer", "lone_pair_layer", "radical_layer",
+                      "lone_pair_offsets"):
             del payload["selection"]["atoms"][0][field]
         del payload["selection"]["texts"][0]["layer"]
         legacy = decode(json.dumps(payload).encode())
@@ -463,6 +465,8 @@ class MoleculeTests(unittest.TestCase):
         atom = molecule.atoms[target]
         self.assertEqual((atom.formal_charge, atom.lone_pairs, atom.radical_electrons), (-1, 2, 1))
         self.assertEqual((atom.charge_offset, atom.charge_rotation), ((15, -20), 42))
+        self.assertEqual(len(set(atom.lone_pair_offsets)), 2)
+        self.assertEqual(atom.lone_pair_offsets, molecule.atoms[source].lone_pair_offsets)
         molecule.undo()
         self.assertEqual(molecule.snapshot(), before)
         molecule.redo()
@@ -989,7 +993,7 @@ class MoleculeTests(unittest.TestCase):
         x, y = molecule.atom_annotation_position(nitrogen, "charge")
 
         self.assertGreater((x - atom.x) * (atom.x - center_x) + (y - atom.y) * (atom.y - center_y), 0)
-        self.assertAlmostEqual(hypot(x - atom.x, y - atom.y), 24)
+        self.assertTrue(10 < hypot(x - atom.x, y - atom.y) < 20)
         molecule.set_atom_annotation_position(nitrogen, "charge", x + 5, y + 7)
         self.assertEqual(molecule.atom_annotation_position(nitrogen, "charge"), (x + 5, y + 7))
         molecule.undo()
@@ -1098,6 +1102,24 @@ class MoleculeTests(unittest.TestCase):
             (70, 70),
         )
         self.assertEqual(molecule.orbitals[dz2].kind, "dz2")
+
+    def test_lobe_and_hybrid_orbitals_start_at_the_nucleus(self):
+        from sketch_clipboard import copy_selection, decode, encode, paste_selection
+
+        molecule = Molecule()
+        lobe = molecule.orbitals[molecule.add_orbital("lobe", 50, 100)]
+        hybrid = molecule.orbitals[molecule.add_orbital("hybrid", 50, 100)]
+        edge = molecule.orbitals[molecule.add_orbital("dz2-edge", 50, 100)]
+        self.assertAlmostEqual(lobe.y + lobe.height / 2, 100)
+        self.assertAlmostEqual(hybrid.y - hybrid.height / 2 + 0.7 * hybrid.height, 100)
+        self.assertEqual((edge.x, edge.y), (50, 100))
+        self.assertGreater(edge.width, edge.height)
+        with self.assertRaises(ValueError):
+            molecule.add_orbital("sp2", 0, 0)
+        pasted = Molecule()
+        paste_selection(pasted, decode(encode(copy_selection(
+            molecule, set(), {("orbital", i) for i in range(3)}))), 0)
+        self.assertEqual([o.kind for o in pasted.orbitals], ["lobe", "hybrid", "dz2-edge"])
 
     def test_orbital_phase_style_survives_undo_and_redo(self):
         molecule = Molecule()
@@ -1243,6 +1265,61 @@ class MoleculeTests(unittest.TestCase):
         a, b = molecule.atoms[first], molecule.atoms[second]
         self.assertAlmostEqual(hypot(a.x - b.x, a.y - b.y), 42)
 
+    def test_flat_and_chair_cleanup_produce_distinct_flat_layouts(self):
+        molecule = Molecule()
+        molecule.add_ring(100, 100, template="cyclohexane-chair-a")
+        for atom in molecule.atoms:
+            atom.z = 12
+        before = molecule.snapshot()
+        self.assertTrue(molecule.standardize_geometry())
+        flat = [(atom.x, atom.y) for atom in molecule.atoms]
+        lengths, angles = self._bond_lengths_and_angles(molecule)
+        self.assertTrue(all(abs(length - 42) < 1e-6 for length in lengths))
+        self.assertTrue(all(abs(angle - 120) < 1e-6 for angle in angles))
+        self.assertTrue(all(atom.z == 0 for atom in molecule.atoms))
+        molecule.undo()
+        self.assertEqual(molecule.snapshot(), before)
+        self.assertTrue(molecule.standardize_geometry(chairs=True))
+        chair = [(atom.x, atom.y) for atom in molecule.atoms]
+        lengths, angles = self._bond_lengths_and_angles(molecule)
+        self.assertTrue(any(abs(angle - 120) > 10 for angle in angles))
+        self.assertNotEqual(flat, chair)
+        self.assertTrue(all(atom.z == 0 for atom in molecule.atoms))
+        molecule.undo()
+        self.assertEqual(molecule.snapshot(), before)
+
+    def test_chair_cleanup_draws_both_fused_cyclohexanes_as_chairs(self):
+        molecule = Molecule()
+        molecule.add_ring(100, 100, template="cyclohexane")
+        molecule.add_ring_fused_to_bond(0, "cyclohexane")
+        molecule.clear_selection()
+        before = molecule.snapshot()
+        self.assertTrue(molecule.standardize_geometry(chairs=True))
+        self.assertTrue(all(atom.z == 0 for atom in molecule.atoms))
+        for ring in ((0, 1, 2, 3, 4, 5), (0, 1, 6, 7, 8, 9)):
+            turns = []
+            for i, index in enumerate(ring):
+                a, b, c = (molecule.atoms[ring[i - 1]], molecule.atoms[index],
+                           molecule.atoms[ring[(i + 1) % 6]])
+                turns.append((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x))
+            self.assertEqual(min(sum(turn > 0 for turn in turns),
+                                 sum(turn < 0 for turn in turns)), 2)
+        self.assertTrue(molecule.undo())
+        self.assertEqual(molecule.snapshot(), before)
+
+    def test_chair_cleanup_rejects_spiro_ring_without_partial_changes(self):
+        molecule = Molecule()
+        molecule.add_ring(100, 100, template="cyclohexane")
+        ring = [0]
+        for index in range(5):
+            ring.append(molecule.add_atom("C", 100 + 20 * index, 40))
+        for first, second in zip(ring, ring[1:] + ring[:1]):
+            molecule.add_bond(first, second)
+        before = molecule.snapshot()
+        with self.assertRaisesRegex(ValueError, "spiro"):
+            molecule.standardize_geometry(chairs=True)
+        self.assertEqual(molecule.snapshot(), before)
+
     def test_ring_atoms_offer_snapped_exocyclic_directions(self):
         for template in ("cyclopentane", "cyclopropane", "cyclohexane", "cycloheptane"):
             molecule = Molecule()
@@ -1289,8 +1366,68 @@ class MoleculeTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Unknown arrow type"):
             molecule.add_arrow(0, 0, 100, 0, "electron-pair")
+        molecule.add_arrow(0, 0, 100, 0, "curved", -4.0)  # strongly bent arrows are allowed
         with self.assertRaisesRegex(ValueError, "curvature must be between"):
-            molecule.add_arrow(0, 0, 100, 0, "curved", 1.1)
+            molecule.add_arrow(0, 0, 100, 0, "curved", 4.1)
+
+    def test_metallocene_is_eta5_bonded_editable_and_keeps_its_perspective(self):
+        from chemistry import analyze_molecule
+
+        molecule = Molecule()
+        metal = molecule.add_metallocene(200, 200, "staggered")
+        self.assertEqual(analyze_molecule(molecule).formula, "C10H10Fe")
+        groups = molecule.haptic_groups()
+        self.assertEqual(sorted(len(ligand) for _metal, ligand, _bonds in groups), [5, 5])
+        self.assertEqual(sum(bond.stereo == "front" for bond in molecule.bonds), 5)
+        half = Molecule()
+        half.add_metallocene(0, 0, "half-sandwich")
+        self.assertEqual(analyze_molecule(half).formula, "C5H5Fe")
+
+        molecule.set_symbol(metal, "Ru")
+        methyl = molecule.add_atom("C", molecule.atoms[2].x - 30, molecule.atoms[2].y - 25)
+        molecule.add_bond(2, methyl)
+        self.assertEqual(analyze_molecule(molecule).formula, "C11H12Ru")
+
+        # The centroid-to-metal line is hit as one bond and erased as a whole η5 group.
+        _metal, ring, _bonds = groups[0]
+        center = (sum(molecule.atoms[i].x for i in ring) / 5,
+                  sum(molecule.atoms[i].y for i in ring) / 5)
+        hit = molecule.nearest_bond((center[0] + molecule.atoms[metal].x) / 2,
+                                    (center[1] + molecule.atoms[metal].y) / 2)
+        self.assertEqual(molecule.bonds[hit].stereo, "haptic")
+        molecule.remove_selection(set(), {hit}, set())
+        self.assertEqual(len(molecule.haptic_groups()), 1)
+        molecule.undo()
+
+        molecule.remove_atom(ring[0])
+        self.assertEqual(sorted(len(ligand) for _m, ligand, _b in molecule.haptic_groups()), [4, 5])
+        molecule.undo()
+
+        positions = [(atom.x, atom.y) for atom in molecule.atoms]
+        molecule.standardize_geometry()
+        self.assertEqual([(atom.x, atom.y) for atom in molecule.atoms][:11], positions[:11])
+
+        molecule.select_atoms(set(range(len(molecule.atoms))))
+        target = Molecule()
+        paste_selection(target, decode(encode(copy_selection(
+            molecule, set(range(len(molecule.bonds))), set()))), 0)
+        self.assertEqual(analyze_molecule(target).formula, "C11H12Ru")
+
+    def test_curved_arrow_maximum_bend_sweeps_270_degrees(self):
+        import math
+        from model import MAX_ARROW_CURVATURE, curved_arrow_points, curved_arrow_sweep
+        self.assertAlmostEqual(math.degrees(curved_arrow_sweep(100, MAX_ARROW_CURVATURE)), 270)
+        self.assertAlmostEqual(math.degrees(curved_arrow_sweep(100, -MAX_ARROW_CURVATURE)), 270)
+        points = curved_arrow_points(0, 0, 100, 0, MAX_ARROW_CURVATURE)
+        self.assertAlmostEqual(points[0][0], 0, places=6)
+        self.assertAlmostEqual(points[-1][0], 100, places=6)
+        # Positive bends bulge toward +y for a left-to-right arrow; negative toward -y.
+        self.assertGreater(max(y for _x, y in points), 100)
+        flipped = curved_arrow_points(0, 0, 100, 0, -MAX_ARROW_CURVATURE)
+        self.assertLess(min(y for _x, y in flipped), -100)
+        # Gentle bends keep their original apex height (0.75 x the Bezier control height).
+        gentle = curved_arrow_points(0, 0, 200, 0, 0.4)
+        self.assertAlmostEqual(max(y for _x, y in gentle), 0.4 * 60 * 0.75, delta=0.5)
 
     def test_arrow_color_is_undoable_and_curved_arrow_can_be_selected(self):
         molecule = Molecule()

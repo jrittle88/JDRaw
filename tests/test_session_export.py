@@ -2,7 +2,9 @@ import io
 import json
 import struct
 import tempfile
+import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,7 +12,7 @@ from unittest.mock import patch
 import cairo
 
 from main import JDRawApp, MoleculeWindow, render_drawing
-from gi.repository import Gio, Gtk
+from gi.repository import Gio, GLib, Gtk
 from model import Molecule
 from session_file import Session, SessionSettings, decode_session, encode_session
 
@@ -34,6 +36,15 @@ def settings(**overrides):
 
 
 class SessionFileTests(unittest.TestCase):
+    def test_click_bond_setting_round_trips_and_defaults_for_old_sessions(self):
+        session = Session.capture(Molecule(), settings(click_bond_placement=True))
+        encoded = encode_session(session)
+        self.assertTrue(decode_session(encoded).settings.click_bond_placement)
+        old = json.loads(encoded)
+        del old["session"]["settings"]["click_bond_placement"]
+        self.assertFalse(decode_session(json.dumps(old).encode())
+                         .settings.click_bond_placement)
+
     def test_empty_and_history_round_trip(self):
         empty = Molecule()
         self.assertEqual(decode_session(encode_session(Session.capture(empty, settings())))
@@ -75,6 +86,7 @@ class SessionFileTests(unittest.TestCase):
             lambda data: data["session"]["settings"].update(zoom=float("nan")),
             lambda data: data["session"]["state"].update(selected_atoms=[3], selected=3),
             lambda data: data["session"]["settings"].update(selected_objects=[["text", 0]]),
+            lambda data: data["session"]["settings"].update(click_bond_placement="yes"),
         ):
             payload = json.loads(json.dumps(valid))
             mutate(payload)
@@ -169,6 +181,112 @@ class SessionWindowTests(unittest.TestCase):
         self.window.input_executor.shutdown(wait=True)
         self.window.destroy()
 
+    def test_cleanup_menu_generates_undoable_and_persistent_3d(self):
+        window = self.window
+        window.molecule.add_ring(100, 100, template="cyclohexane")
+        window.molecule.clear_selection()
+        before = window.molecule.snapshot()
+        options = window.cleanup_button.get_popover().get_child()
+        labels = []
+        option = options.get_first_child()
+        while option is not None:
+            labels.append(option.get_label())
+            option = option.get_next_sibling()
+        self.assertEqual(labels, ["2D standard (flat rings)", "2D cyclohexane chairs",
+                                  "3D optimized conformer"])
+        options.get_last_child().emit("clicked")
+        deadline = time.monotonic() + 10
+        while window.status_text.get_text() == "Generating 3D conformer…" and time.monotonic() < deadline:
+            GLib.MainContext.default().iteration(False)
+            time.sleep(0.005)
+        self.assertEqual(window.status_text.get_text(),
+                         "Cleanup complete · 3D rotate active: drag the selection to turn it")
+        self.assertEqual(window.tool, "rotate-3d")
+        self.assertTrue(window.tool_buttons["rotate-3d"].get_active())
+        self.assertEqual(window.molecule.selected_atoms, set(range(6)))
+        self.assertEqual(window.selected_bonds, set(range(6)))
+        self.assertGreater(max(a.z for a in window.molecule.atoms)
+                           - min(a.z for a in window.molecule.atoms), 5)
+        after = window.molecule.snapshot()
+        self.assertEqual(decode_session(encode_session(window._capture_session())).state.to_state(),
+                         after)
+        self.assertTrue(window.molecule.undo())
+        self.assertEqual(window.molecule.snapshot(), before)
+        self.assertTrue(window.molecule.redo())
+        self.assertEqual(window.molecule.snapshot()[:8], after[:8])
+
+    def test_select_tool_selects_the_last_drawn_object(self):
+        window = self.window
+        first = window.molecule.add_atom("C", 0, 0)
+        second = window.molecule.add_atom_and_bond(first, "C", 60, 0)
+        window.molecule.clear_selection()
+        window.tool_buttons["bond"].set_active(True)
+        window.tool_buttons["select"].set_active(True)
+        self.assertEqual(window.molecule.selected_atoms, {first, second})
+        self.assertEqual(window.selected_bonds, {0})
+        window.tool_buttons["arrow"].set_active(True)
+        window.molecule.add_arrow(0, 50, 100, 50, "reaction")
+        window.tool_buttons["select"].set_active(True)
+        self.assertEqual(window.selected_objects, {("arrow", 0)})
+        self.assertEqual(window.molecule.selected_atoms, set())
+        self.assertEqual(window.selected_arrow, 0)
+
+    def test_3d_cleanup_does_not_replace_edits_made_while_running(self):
+        window = self.window
+        window.molecule.add_ring(100, 100, template="cyclohexane")
+        window.molecule.clear_selection()
+        future = Future()
+        with patch.object(window.input_executor, "submit", return_value=future):
+            window._clean_up("3d")
+        window.molecule.add_text("new edit", 200, 200)
+        edited = window.molecule.snapshot()
+        future.set_result(({0: (1, 2, 3)}, []))
+        deadline = time.monotonic() + 2
+        while window.status_text.get_text() == "Generating 3D conformer…" and time.monotonic() < deadline:
+            GLib.MainContext.default().iteration(False)
+            time.sleep(0.005)
+        self.assertEqual(window.molecule.snapshot(), edited)
+        self.assertIn("drawing changed", window.status_text.get_text())
+
+    def test_xyz_export_runs_3d_cleanup_first_and_reuses_it(self):
+        window = self.window
+        window.molecule.add_ring(100, 100, template="cyclohexane")
+        window.molecule.clear_selection()
+        written = []
+        with patch.object(window, "_show_file_chooser",
+                          side_effect=lambda chooser, _callback, content: written.append(content)):
+            window._export_xyz()
+            deadline = time.monotonic() + 30
+            while not written and time.monotonic() < deadline:
+                GLib.MainContext.default().iteration(False)
+                time.sleep(0.005)
+            self.assertTrue(written)
+            self.assertIn("3D cleanup", written[0].splitlines()[1])
+            self.assertTrue(any(atom.z for atom in window.molecule.atoms))
+            self.assertEqual(window.tool, "bond")
+            # Already cleaned: exporting again leaves the drawing untouched.
+            cleaned = window.molecule.snapshot()
+            with patch.object(window.input_executor, "submit") as submit:
+                window._export_xyz()
+            submit.assert_not_called()
+            self.assertEqual(window.molecule.snapshot(), cleaned)
+            self.assertEqual(len(written), 2)
+
+    def test_2d_cleanup_moves_only_selected_atoms(self):
+        window = self.window
+        molecule = window.molecule
+        first = molecule.add_atom("C", 0, 0)
+        second = molecule.add_atom_and_bond(first, "C", 90, 0)
+        third = molecule.add_atom_and_bond(second, "C", 150, 100)
+        molecule.select_atoms({second, third})
+        before = molecule.snapshot()
+        window._clean_up("flat")
+        self.assertEqual(molecule.atoms[first], before[0][first])
+        self.assertNotEqual(molecule.atoms[second], before[0][second])
+        self.assertIn("Attachment", window.status_text.get_text())
+        self.assertTrue(molecule.undo())
+        self.assertEqual(molecule.snapshot(), before)
+
     def test_restore_preserves_document_history_and_controls(self):
         window = self.window
         window.molecule.add_ring(100, 100, template="benzene")
@@ -182,17 +300,30 @@ class SessionWindowTests(unittest.TestCase):
         window.molecule.select_atoms({0, 1})
         window.selected_orbital = 0
         window.bond_buttons[1.5].set_active(True)
+        window.click_bond_button.set_active(True)
         window.zoom = 1.5
         saved = decode_session(encode_session(window._capture_session()))
         before = saved.molecule().snapshot()
+        window.click_bond_button.set_active(False)
+        self.assertFalse(window.click_bond_placement)
         window._restore_session(saved)
         self.assertEqual(window.molecule.snapshot(), before)
         self.assertEqual(window._capture_session(), saved)
         self.assertTrue(window.tool_buttons["rotate-3d"].get_active())
         self.assertTrue(window.bond_buttons[1.5].get_active())
+        self.assertTrue(window.click_bond_button.get_active())
         self.assertEqual(window.selected_orbital, 0)
         self.assertEqual(window.zoom_label.get_text(), "150%")
         self.assertTrue(window.molecule.can_redo)
+
+    def test_click_bond_toggle_cancels_pending_two_click_start(self):
+        window = self.window
+        window.bond_start = window.molecule.add_atom("C", 100, 100)
+        window.click_bond_button.set_active(True)
+        self.assertIsNone(window.bond_start)
+        self.assertTrue(window.click_bond_placement)
+        window.click_bond_button.set_active(False)
+        self.assertFalse(window.click_bond_placement)
 
     def test_invalid_open_does_not_replace_current_session(self):
         window = self.window

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import zlib
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,28 +24,52 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 from chemistry import (
     ChemistryExportError,
     ChemistryInputError,
+    IupacNameError,
+    iupac_name,
     add_benzene_fused_to_bond,
     analyze_molecule,
     canonical_smiles,
+    cleanup_3d_coordinates,
     explicit_hydrogen_count,
     implicit_hydrogen_counts,
     inchi_string,
+    molecule_from_clipboard_text,
     molecule_from_input,
+    preserve_cleanup_stereochemistry,
+    has_3d_cleanup,
     xyz_coordinates,
 )
 from model import (
-    BRACKET_KINDS, DEFAULT_BOND_WIDTH, ELEMENT_SYMBOLS, FUNCTIONAL_GROUPS,
-    ArrowAnnotation, Atom, BracketAnnotation, COLORS, Molecule, OrbitalAnnotation,
+    MAX_ARROW_CURVATURE, CLOSED_SHAPE_KINDS, curved_arrow_points, LINE_SHAPE_KINDS, SHAPE_KINDS, arc_aspect,
+    ATOM_ANNOTATION_SCALE_FIELDS, BRACKET_KINDS, DEFAULT_BOND_WIDTH, ELEMENT_SYMBOLS, FUNCTIONAL_GROUPS,
+    group_definition, group_description, is_group_atom,
+    LONE_PAIR_DOT_RADIUS, LONE_PAIR_DOT_SPACING, RADICAL_DOT_RADIUS, RADICAL_DOT_SPACING,
+    ArrowAnnotation, Atom, BracketAnnotation, COLORS, METALLOCENE_KINDS, Molecule,
+    ORBITAL_DEFAULT_SIZES,
+    ORBITAL_EXTENT_FRACTIONS, ORBITAL_ROTATION_HANDLE_GAP, SQUARE_ORBITAL_KINDS,
+    OrbitalAnnotation, orbital_selection_half_extents,
     RING_TEMPLATES, TEXT_LINE_SPACING, bracket_paths, cmyk_to_rgb_hex, color_hex,
     snap_bond_angle,
 )
 from sketch_clipboard import (
     MAX_BYTES, MIME_TYPE, copy_selection, decode, encode, paste_selection,
 )
+from help_content import HELP_SECTIONS
 from session_file import MAX_SESSION_BYTES, Session, SessionSettings, decode_session, encode_session
 
 
 APP_ID = "org.jdraw.JDRaw"
+ROTATION_DEGREES_PER_PIXEL = 0.6
+
+
+@dataclass
+class Rotation3DDrag:
+    atoms: set[int]
+    attachment: tuple[int, int] | None
+    offset: tuple[float, float] = (0, 0)
+    horizontal: bool | None = None
+
+
 TOOLS = (
     ("select", "Select", "mouse-pointer"),
     ("bond", "Bond", "chain-link"),
@@ -54,9 +79,11 @@ TOOLS = (
     ("text", "Text", "insert-text"),
     ("arrow", "Arrow", "go-next"),
     ("bracket", "Bracket", "insert-object"),
+    ("shape", "Shapes", "draw-rectangle"),
     ("pen", "Pen", "draw-freehand"),
     ("erase", "Erase", "edit-delete"),
     ("orbital", "Orbital", "media-record"),
+    ("metallocene", "Metallocene", "view-grid"),
     ("rotate-3d", "3D rotate", "object-rotate-right"),
 )
 HOVER_ELEMENT_KEYS = {
@@ -65,6 +92,12 @@ HOVER_ELEMENT_KEYS = {
     "o": "O", "p": "P", "q": "Mo", "r": "Br", "s": "S", "t": "Te", "u": "Cu",
     "v": "V", "w": "W", "y": "Y", "z": "Zn",
 }
+HOVER_BOND_KEYS = {
+    "1": (1, "plain"), "2": (2, "plain"), "3": (3, "plain"),
+    "w": (1, "wedge"), "h": (1, "hashed"), "y": (1, "wavy"),
+}
+HOVER_BOND_RADIUS = 10.0
+HOVER_BOND_ATOM_RADIUS = 10.0
 RING_BUTTONS = (
     ("ring:cyclopropane", "Cyclopropane"),
     ("ring:cyclobutane", "Cyclobutane"),
@@ -78,6 +111,11 @@ RING_BUTTONS = (
     ("ring:cyclooctane", "Cyclooctane"),
     ("ring:adamantyl", "Adamantyl (attaches at the 1-position)"),
 )
+METALLOCENE_CHOICES = (
+    ("staggered", "Staggered sandwich (ferrocene)"),
+    ("eclipsed", "Eclipsed sandwich"),
+    ("half-sandwich", "Half-sandwich (CpM)"),
+)
 BRACKET_CHOICES = (
     ("square-pair", "Square brackets"),
     ("square-left", "Left square bracket"),
@@ -88,6 +126,18 @@ BRACKET_CHOICES = (
     ("parentheses", "Parentheses"),
     ("dagger", "Dagger"),
     ("double-dagger", "Double dagger"),
+)
+SHAPE_CHOICES = (
+    ("rectangle", "Rectangle"),
+    ("rounded-rectangle", "Rounded rectangle"),
+    ("ellipse", "Ellipse"),
+    ("line", "Line"),
+    ("line-bold", "Bold line"),
+    ("arc-90", "90° arc"),
+    ("arc-120", "120° arc"),
+    ("arc-180", "180° arc"),
+    ("arc-270", "270° arc"),
+    ("line-wavy", "Wavy line"),
 )
 TOOL_BUTTONS = tuple(
     entry
@@ -135,6 +185,9 @@ ORBITAL_KINDS = (
     ("p", "p orbital"),
     ("d", "d_xy orbital"),
     ("dz2", "d_z² orbital"),
+    ("dz2-edge", "d_z² orbital (torus edge-on)"),
+    ("lobe", "single wavefunction lobe"),
+    ("hybrid", "hybrid (sp³-type) orbital"),
 )
 ORBITAL_APPEARANCES = (
     ("black-white", "Black phase · white opposite phase"),
@@ -199,6 +252,185 @@ def point_in_polygon(x: float, y: float, points: list[tuple[float, float]]) -> b
                 inside = not inside
         previous_x, previous_y = current_x, current_y
     return inside
+
+
+DOUBLE_BOND_SPACING = 7.6  # ACS style: about 18% of the standard 42 px bond
+
+
+def double_bond_lines(
+    molecule: Molecule, index: int, neighbors: list[list[int]],
+    inward: tuple[float, float] | None, labelled: set[int], spacing: float,
+    forced_side: int | None = None,
+) -> list[tuple[float, float, float]]:
+    """ACS-style double bond: (perpendicular offset, start trim, end trim) per line.
+
+    The bond is centered when neither end has exactly one other neighbor
+    (ethylene, isobutylene, ketone C=O); otherwise the main line joins the
+    atoms and a shortened second line sits inside the ring or on the side with
+    more substituents.  Trims are negative where a line must extend to meet a
+    neighboring bond.
+    """
+    bond = molecule.bonds[index]
+    first, second = molecule.atoms[bond.first], molecule.atoms[bond.second]
+    dx, dy = second.x - first.x, second.y - first.y
+    length = math.hypot(dx, dy)
+    ux, uy = dx / length, dy / length
+    nx, ny = -uy, ux
+    ends = []
+    for atom_index, other, sign in ((bond.first, bond.second, 1), (bond.second, bond.first, -1)):
+        atom = molecule.atoms[atom_index]
+        directions = []
+        for neighbor in neighbors[atom_index]:
+            if neighbor == other:
+                continue
+            vx, vy = molecule.atoms[neighbor].x - atom.x, molecule.atoms[neighbor].y - atom.y
+            norm = math.hypot(vx, vy)
+            if norm > 1e-6:
+                directions.append((vx / norm, vy / norm))
+        # Bond direction pointing away from this end, into the bond.
+        ends.append((atom_index, (ux * sign, uy * sign), directions))
+
+    def side_angle(end, side: int) -> float | None:
+        """Smallest angle between the bond and a neighbor on the given side."""
+        _, (bx, by), directions = end
+        angles = [
+            math.atan2(abs(bx * vy - by * vx), bx * vx + by * vy)
+            for vx, vy in directions
+            if (vx * nx + vy * ny) * side > 1e-6
+        ]
+        return min(angles) if angles else None
+
+    def trim(end, offset: float, centered: bool) -> float:
+        if end[0] in labelled or abs(offset) < 1e-9:
+            return 0.0
+        side = 1 if offset > 0 else -1
+        angle = side_angle(end, side)
+        if angle is None or angle < 0.2 or angle > math.pi - 0.2:
+            return 0.0
+        distance = abs(offset)
+        # Centered lines meet the neighboring bond; inner lines stop on the bisector.
+        value = distance / math.tan(angle if centered else angle / 2)
+        return max(-distance * 1.5, min(value, length * 0.3))
+
+    counts = [len(end[2]) for end in ends]
+    if forced_side:
+        side = forced_side
+    elif inward is not None:
+        side = 1 if inward[0] * nx + inward[1] * ny > 0 else -1
+    elif 1 not in counts:
+        side = 0
+    else:
+        weights = [0.0, 0.0]
+        for end in ends:
+            for vx, vy in end[2]:
+                projection = vx * nx + vy * ny
+                if abs(projection) > 1e-6:
+                    weights[projection > 0] += 1
+        if weights[1] != weights[0]:
+            side = 1 if weights[1] > weights[0] else -1
+        else:
+            # Tie (e.g. E-alkenes): put the second line to the right, or below.
+            side = 1 if nx > 1e-6 or abs(nx) <= 1e-6 and ny > 0 else -1
+    if side == 0:
+        half = spacing / 2
+        return [
+            (offset, trim(ends[0], offset, True), trim(ends[1], offset, True))
+            for offset in (-half, half)
+        ]
+    inner = side * spacing
+    return [
+        (0.0, 0.0, 0.0),
+        (inner, trim(ends[0], inner, False), trim(ends[1], inner, False)),
+    ]
+
+
+def partial_bond_chain_sides(
+    molecule: Molecule, skip: set[tuple[int, int]]
+) -> dict[int, int]:
+    """Dashed-line side (relative to each bond's own normal) for cumulated 1.5/2.5 bonds.
+
+    Partial bonds sharing an atom form a chain; every bond in it puts its dashed
+    line on the same side of the path, chosen by the side with more substituents
+    (ties: right of, or below, the first bond).
+    """
+    partial = [
+        index for index, bond in enumerate(molecule.bonds)
+        if bond.partial and bond.stereo == "plain" and bond.order in (1, 2)
+        and tuple(sorted((bond.first, bond.second))) not in skip
+        and 0 <= bond.first < len(molecule.atoms) and 0 <= bond.second < len(molecule.atoms)
+    ]
+    by_atom: dict[int, list[int]] = {}
+    for index in partial:
+        bond = molecule.bonds[index]
+        by_atom.setdefault(bond.first, []).append(index)
+        by_atom.setdefault(bond.second, []).append(index)
+    sides: dict[int, int] = {}
+    seen: set[int] = set()
+    for start in partial:
+        if start in seen:
+            continue
+        visited, pending = {start}, [start]
+        while pending:
+            bond = molecule.bonds[pending.pop()]
+            for atom in (bond.first, bond.second):
+                for nxt in by_atom[atom]:
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        pending.append(nxt)
+        seen |= visited
+        if len(visited) < 2:
+            continue
+        # Walk from a chain end so each bond's travel direction is well defined.
+        ends = [i for i in visited if any(
+            len(by_atom[a]) == 1 for a in (molecule.bonds[i].first, molecule.bonds[i].second))]
+        first_index = min(ends or visited)
+        bond = molecule.bonds[first_index]
+        origin = (bond.second if len(by_atom[bond.first]) != 1
+                  and len(by_atom[bond.second]) == 1 else bond.first)
+        stack, component, walked = [(first_index, origin)], [], {first_index}
+        while stack:
+            index, origin = stack.pop()
+            component.append((index, origin))
+            bond = molecule.bonds[index]
+            tip = bond.second if origin == bond.first else bond.first
+            for nxt in by_atom[tip]:
+                if nxt not in walked:
+                    walked.add(nxt)
+                    stack.append((nxt, tip))
+        chain_atoms = {a for i, _ in component
+                       for a in (molecule.bonds[i].first, molecule.bonds[i].second)}
+        weight = 0.0
+        frames = []
+        for index, origin in component:
+            bond = molecule.bonds[index]
+            tip = bond.second if origin == bond.first else bond.first
+            a, b = molecule.atoms[origin], molecule.atoms[tip]
+            length = math.hypot(b.x - a.x, b.y - a.y)
+            if length < 1e-6:
+                continue
+            nx, ny = -(b.y - a.y) / length, (b.x - a.x) / length
+            frames.append((index, origin == bond.first, nx, ny))
+            for end in (origin, tip):
+                for other in molecule.bonds:
+                    if other.stereo == "haptic" or end not in (other.first, other.second):
+                        continue
+                    neighbor = other.second if other.first == end else other.first
+                    if neighbor in chain_atoms or not 0 <= neighbor < len(molecule.atoms):
+                        continue
+                    atom, target = molecule.atoms[end], molecule.atoms[neighbor]
+                    projection = (target.x - atom.x) * nx + (target.y - atom.y) * ny
+                    if abs(projection) > 1e-6:
+                        weight += 1 if projection > 0 else -1
+        if not frames:
+            continue
+        if weight:
+            travel_side = 1 if weight > 0 else -1
+        else:
+            _, _, nx, ny = frames[0]
+            travel_side = 1 if nx > 1e-6 or abs(nx) <= 1e-6 and ny > 0 else -1
+        for index, forward, _, _ in frames:
+            sides[index] = travel_side if forward else -travel_side
+    return sides
 
 
 def ring_bond_inward_directions(
@@ -364,17 +596,15 @@ def draw_arrow(
         context.stroke()
 
     if arrow.kind == "curved":
-        ux, uy = dx / length, dy / length
-        nx, ny = -uy, ux
-        height = arrow.curvature * min(60, length * 0.45)
-        c1 = (x1 + dx * 0.28 + nx * height, y1 + dy * 0.28 + ny * height)
-        c2 = (x2 - dx * 0.28 + nx * height, y2 - dy * 0.28 + ny * height)
-        context.move_to(x1, y1)
-        context.curve_to(*c1, *c2, x2, y2)
+        points = curved_arrow_points(x1, y1, x2, y2, arrow.curvature, steps=96)
+        context.move_to(*points[0])
+        for point in points[1:]:
+            context.line_to(*point)
         context.stroke()
-        tangent = math.hypot(x2 - c2[0], y2 - c2[1])
-        if tangent > 1:
-            head(x2, y2, (x2 - c2[0]) / tangent, (y2 - c2[1]) / tangent, "filled")
+        before_x, before_y = points[-2]
+        tangent = math.hypot(x2 - before_x, y2 - before_y)
+        if tangent > 1e-9:
+            head(x2, y2, (x2 - before_x) / tangent, (y2 - before_y) / tangent, "filled")
     elif arrow.kind == "equilibrium":
         separation = 5 * handedness
         ux, uy = dx / length, dy / length
@@ -433,18 +663,53 @@ def draw_bracket(
     color: str = "black",
     kind: str = "square-pair",
     size_scale: float = 1.0,
+    dashed: bool = False,
+    shadow: bool = False,
+    filled: bool = False,
+    line_width: float = 2.0,
 ) -> None:
-    set_source_color(context, color)
-    context.set_line_width(2)
-    context.set_line_cap(cairo.LINE_CAP_ROUND)
-    context.set_line_join(cairo.LINE_JOIN_ROUND)
-    for path in bracket_paths(BracketAnnotation(
+    paths = bracket_paths(BracketAnnotation(
         x1, y1, x2, y2, color, kind=kind, size_scale=size_scale
-    )):
-        context.move_to(*path[0])
-        for point in path[1:]:
-            context.line_to(*point)
+    ))
+    closed = kind in CLOSED_SHAPE_KINDS
+    width = line_width * (2.5 if kind == "line-bold" else 1)
+
+    def trace(dx: float = 0.0, dy: float = 0.0) -> None:
+        for path in paths:
+            context.move_to(path[0][0] + dx, path[0][1] + dy)
+            for point in path[1:]:
+                context.line_to(point[0] + dx, point[1] + dy)
+            if closed:
+                context.close_path()
+
+    context.save()
+    context.set_line_cap(
+        cairo.LINE_CAP_BUTT if dashed or kind in LINE_SHAPE_KINDS else cairo.LINE_CAP_ROUND)
+    context.set_line_join(cairo.LINE_JOIN_ROUND)
+    context.set_line_width(width)
+    if shadow:
+        offset = 4 * size_scale
+        context.set_source_rgb(0.74, 0.74, 0.74)
+        trace(offset, offset)
+        if closed:
+            context.fill()
+        else:
+            context.stroke()
+    if closed and (filled or shadow):
+        if filled:
+            value = color_hex(color).lstrip("#")
+            red, green, blue = (int(value[i:i + 2], 16) / 255 for i in (0, 2, 4))
+            context.set_source_rgb(*(0.78 + 0.22 * value for value in (red, green, blue)))
+        else:
+            context.set_source_rgb(1, 1, 1)
+        trace()
+        context.fill()
+    set_source_color(context, color)
+    if dashed:
+        context.set_dash([4.5 * line_width / 2, 3.5 * line_width / 2])
+    trace()
     context.stroke()
+    context.restore()
 
 
 def draw_stroke(
@@ -558,134 +823,107 @@ def draw_orbital(
             0,
             not black_phase,
         )
-    elif orbital.kind == "dz2":
-        def draw_torus(front_half: bool = False) -> None:
-            context.save()
-            context.scale(orbital.width * 0.48, orbital.height * 0.20)
-            if front_half:
-                context.rectangle(-1.1, 0, 2.2, 1.1)
-                context.clip()
-            context.arc(0, 0, 1, 0, math.tau)
-            context.arc_negative(0, 0, 0.53, math.tau, 0)
-            context.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+    elif orbital.kind in ("lobe", "hybrid", "dz2", "dz2-edge"):
+        def teardrop(length: float, width: float) -> None:
+            # Tip at the origin (the nucleus); the rounded end points along -y.
+            half = width / 2
+            context.move_to(0, 0)
+            context.curve_to(half * 0.42, 0, half, -length * 0.36,
+                             half, -length * 0.68)
+            context.curve_to(half, -length * 0.90, half * 0.56, -length, 0, -length)
+            context.curve_to(-half * 0.56, -length, -half, -length * 0.90,
+                             -half, -length * 0.68)
+            context.curve_to(-half, -length * 0.36, -half * 0.42, 0, 0, 0)
+            context.close_path()
+
+        def paint(dark: bool, width: float, cx: float, cy: float, radius: float) -> None:
+            outline_only = not shade_phases and not dark
             if shade_phases:
-                gradient = cairo.RadialGradient(-0.24, -0.3, 0.02, 0, 0, 1.15)
-                if not black_phase:
-                    gradient.add_color_stop_rgb(0, 0.62, 0.62, 0.62)
-                    gradient.add_color_stop_rgb(1, 0.03, 0.03, 0.03)
+                gradient = cairo.RadialGradient(
+                    cx - radius * 0.4, cy - radius * 0.4, radius * 0.05, cx, cy, radius * 1.2)
+                if dark:
+                    gradient.add_color_stop_rgb(0, 0.66, 0.66, 0.66)
+                    gradient.add_color_stop_rgb(0.55, 0.18, 0.18, 0.18)
+                    gradient.add_color_stop_rgb(1, 0.02, 0.02, 0.02)
                 else:
                     gradient.add_color_stop_rgb(0, 1, 1, 1)
-                    gradient.add_color_stop_rgb(1, 0.72, 0.72, 0.72)
+                    gradient.add_color_stop_rgb(0.55, 0.80, 0.80, 0.80)
+                    gradient.add_color_stop_rgb(1, 0.42, 0.42, 0.42)
                 context.set_source(gradient)
             else:
-                if not black_phase:
-                    context.set_source_rgb(0.02, 0.02, 0.02)
-                else:
-                    context.set_source_rgb(1, 1, 1)
-            context.fill()
-            context.set_source_rgb(0.06, 0.06, 0.06)
-            context.set_line_width(0.045)
-            context.new_path()
-            context.arc(0, 0, 1, 0, math.tau)
+                value = 0.02 if dark else 1.0
+                context.set_source_rgb(value, value, value)
+            context.fill_preserve()
+            context.set_source_rgb(0.02, 0.02, 0.02)
+            context.set_line_width(
+                max(1.2, width * 0.10) if outline_only else max(0.7, width * 0.025))
             context.stroke()
-            context.new_path()
-            context.arc(0, 0, 0.53, 0, math.tau)
-            context.stroke()
+
+        def lobe(length: float, width: float, angle: float, dark: bool) -> None:
+            context.save()
+            context.rotate(angle)
+            teardrop(length, width)
             context.restore()
+            # The gradient is defined in the unrotated frame so highlights stay upper-left.
+            direction_x, direction_y = math.sin(angle), -math.cos(angle)
+            paint(dark, width, direction_x * length * 0.66, direction_y * length * 0.66,
+                  max(width, length * 0.62) * 0.62)
 
-        draw_torus()
-
-        half_width = orbital.width * 0.18
-        half_height = orbital.height * 0.49
-        waist_width = orbital.width * 0.08
-        context.move_to(0, -half_height)
-        context.curve_to(
-            half_width * 0.68,
-            -half_height * 0.94,
-            half_width,
-            -half_height * 0.70,
-            half_width,
-            -orbital.height * 0.22,
-        )
-        context.curve_to(
-            half_width,
-            -orbital.height * 0.08,
-            waist_width,
-            -orbital.height * 0.04,
-            waist_width,
-            0,
-        )
-        context.curve_to(
-            waist_width,
-            orbital.height * 0.04,
-            half_width,
-            orbital.height * 0.08,
-            half_width,
-            orbital.height * 0.22,
-        )
-        context.curve_to(
-            half_width,
-            half_height * 0.70,
-            half_width * 0.68,
-            half_height * 0.94,
-            0,
-            half_height,
-        )
-        context.curve_to(
-            -half_width * 0.68,
-            half_height * 0.94,
-            -half_width,
-            half_height * 0.70,
-            -half_width,
-            orbital.height * 0.22,
-        )
-        context.curve_to(
-            -half_width,
-            orbital.height * 0.08,
-            -waist_width,
-            orbital.height * 0.04,
-            -waist_width,
-            0,
-        )
-        context.curve_to(
-            -waist_width,
-            -orbital.height * 0.04,
-            -half_width,
-            -orbital.height * 0.08,
-            -half_width,
-            -orbital.height * 0.22,
-        )
-        context.curve_to(
-            -half_width,
-            -half_height * 0.70,
-            -half_width * 0.68,
-            -half_height * 0.94,
-            0,
-            -half_height,
-        )
-        context.close_path()
-        if shade_phases:
-            gradient = cairo.RadialGradient(
-                0, 0, 0.02, 0, 0, half_height * 1.2
-            )
-            if black_phase:
-                gradient.add_color_stop_rgb(0, 0.62, 0.62, 0.62)
-                gradient.add_color_stop_rgb(1, 0.03, 0.03, 0.03)
-            else:
-                gradient.add_color_stop_rgb(0, 1, 1, 1)
-                gradient.add_color_stop_rgb(1, 0.72, 0.72, 0.72)
-            context.set_source(gradient)
+        width, height = orbital.width, orbital.height
+        context.save()
+        if orbital.kind == "lobe":
+            context.translate(0, height / 2)
+            lobe(height, width, 0, black_phase)
+        elif orbital.kind == "hybrid":
+            context.translate(0, height * 0.2)
+            lobe(height * 0.7, width, 0, black_phase)
+            lobe(height * 0.3, width * 0.5, math.pi, not black_phase)
+        elif orbital.kind == "dz2-edge":
+            lobe(width / 2, height * 0.68, math.pi / 2, black_phase)
+            lobe(width / 2, height * 0.68, -math.pi / 2, black_phase)
+            context.save()
+            context.scale(width * 0.065, height / 2)
+            context.arc(0, 0, 1, 0, math.tau)
+            context.restore()
+            paint(not black_phase, width * 0.13, 0, 0, height * 0.5)
         else:
-            if black_phase:
-                context.set_source_rgb(0.02, 0.02, 0.02)
-            else:
-                context.set_source_rgb(1, 1, 1)
-        context.fill_preserve()
-        context.set_source_rgb(0.06, 0.06, 0.06)
-        context.set_line_width(1.1)
-        context.stroke()
+            ring_width = max(1.2, width * 0.06)
 
-        draw_torus(front_half=True)
+            def ring(back: bool) -> None:
+                # The back half of the ring sits behind the lobes.
+                context.save()
+                context.rectangle(-width, -height if back else 0, 2 * width, height)
+                context.clip()
+                context.new_path()
+                if black_phase:
+                    # Dark lobes: the ring is a plain outline.
+                    context.save()
+                    context.scale(width / 2 - ring_width / 2, height * 0.065)
+                    context.arc(0, 0, 1, 0, math.tau)
+                    context.restore()
+                    context.set_source_rgb(0.02, 0.02, 0.02)
+                    context.set_line_width(ring_width)
+                    context.stroke()
+                    context.restore()
+                    return
+                # Light lobes: a torus band shaded in the opposite (dark) phase.
+                context.save()
+                context.scale(width / 2, height * 0.085)
+                context.arc(0, 0, 1, 0, math.tau)
+                context.restore()
+                context.save()
+                context.scale(width * 0.33, height * 0.038)
+                context.arc_negative(0, 0, 1, math.tau, 0)
+                context.restore()
+                context.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+                paint(not black_phase, width * 0.3, 0, 0, width * 0.5)
+                context.restore()
+
+            ring(back=True)
+            lobe(height / 2, width * 0.62, 0, black_phase)
+            lobe(height / 2, width * 0.62, math.pi, black_phase)
+            ring(back=False)
+        context.restore()
     else:
         for x_sign, y_sign in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
             context.save()
@@ -725,25 +963,19 @@ def draw_orbital(
         context.set_source_rgba(0.10, 0.38, 0.68, 0.9)
         context.set_line_width(1.5)
         context.set_dash((4, 3))
-        context.rectangle(
-            -orbital.width / 2,
-            -orbital.height / 2,
-            orbital.width,
-            orbital.height,
-        )
+        half_width, half_height = orbital_selection_half_extents(orbital)
+        handle_y = -half_height - ORBITAL_ROTATION_HANDLE_GAP
+        context.rectangle(-half_width, -half_height, 2 * half_width, 2 * half_height)
         context.stroke()
         context.set_dash([])
-        context.rectangle(
-            orbital.width / 2 - 5, orbital.height / 2 - 5, 10, 10
-        )
+        context.rectangle(half_width - 5, half_height - 5, 10, 10)
         context.fill()
-        context.set_dash([])
         context.set_source_rgb(0.10, 0.38, 0.68)
         context.set_line_width(1.4)
-        context.move_to(0, -orbital.height / 2)
-        context.line_to(0, -orbital.height / 2 - 18)
+        context.move_to(0, -half_height)
+        context.line_to(0, handle_y)
         context.stroke()
-        context.arc(0, -orbital.height / 2 - 18, 5, 0, math.tau)
+        context.arc(0, handle_y, 5, 0, math.tau)
         context.set_source_rgb(1, 1, 1)
         context.fill_preserve()
         context.set_source_rgb(0.10, 0.38, 0.68)
@@ -773,13 +1005,116 @@ class MolecularBondHalo:
         )
 
 
+def flattened_ring_ellipse(
+    atoms: list, center_x: float, center_y: float,
+) -> tuple[float, float, float] | None:
+    """Inner ellipse (major, minor, angle) for a ring drawn foreshortened, else None."""
+    count = len(atoms)
+    sxx = sum((atom.x - center_x) ** 2 for atom in atoms) / count
+    syy = sum((atom.y - center_y) ** 2 for atom in atoms) / count
+    sxy = sum((atom.x - center_x) * (atom.y - center_y) for atom in atoms) / count
+    spread = math.hypot((sxx - syy) / 2, sxy)
+    large, small = (sxx + syy) / 2 + spread, max(0.0, (sxx + syy) / 2 - spread)
+    if large <= 0 or math.sqrt(small / large) > 0.75:
+        return None
+    angle = 0.5 * math.atan2(2 * sxy, sxx - syy)
+    # Points evenly spaced on an ellipse have variance a^2/2 along each axis.
+    return (0.62 * math.sqrt(2 * large), 0.62 * math.sqrt(2 * small), angle)
+
+
+def haptic_bond_segments(molecule: Molecule) -> dict[int, tuple[tuple[float, float], int, tuple[int, ...]]]:
+    """Map the first bond of each η-coordination group to (ligand centroid, metal, bonds)."""
+    segments = {}
+    for metal, ligand_atoms, bond_indices in molecule.haptic_groups():
+        center = (
+            sum(molecule.atoms[index].x for index in ligand_atoms) / len(ligand_atoms),
+            sum(molecule.atoms[index].y for index in ligand_atoms) / len(ligand_atoms),
+        )
+        segments[bond_indices[0]] = (center, metal, bond_indices)
+    return segments
+
+
+def front_face_direction(
+    molecule: Molecule, bond_index: int, nx: float, ny: float,
+) -> tuple[float, float]:
+    """Unit normal pointing away from the ring that owns a perspective front edge."""
+    bond = molecule.bonds[bond_index]
+    first, second = molecule.atoms[bond.first], molecule.atoms[bond.second]
+    ring = next(
+        (cycle.atom_indices for cycle in molecule.aromatic_cycles
+         if bond.first in cycle.atom_indices and bond.second in cycle.atom_indices),
+        None,
+    )
+    if ring is None:
+        ring = [
+            other for item in molecule.bonds if item.stereo != "haptic"
+            for atom_index, other in ((item.first, item.second), (item.second, item.first))
+            if atom_index in (bond.first, bond.second) and other not in (bond.first, bond.second)
+        ]
+    if not ring:
+        return (nx, ny) if ny >= 0 else (-nx, -ny)
+    center_x = sum(molecule.atoms[index].x for index in ring) / len(ring)
+    center_y = sum(molecule.atoms[index].y for index in ring) / len(ring)
+    midpoint_x, midpoint_y = (first.x + second.x) / 2, (first.y + second.y) / 2
+    direction_x, direction_y = nx, ny
+    ellipse = (
+        flattened_ring_ellipse([molecule.atoms[index] for index in ring], center_x, center_y)
+        if len(ring) >= 3 else None
+    )
+    if ellipse is not None:
+        # Extrude along the foreshortened axis so adjacent faces meet like a prism side.
+        direction_x, direction_y = -math.sin(ellipse[2]), math.cos(ellipse[2])
+    if (midpoint_x - center_x) * direction_x + (midpoint_y - center_y) * direction_y < 0:
+        return -direction_x, -direction_y
+    return direction_x, direction_y
+
+
+def draw_haptic_bond(
+    context: cairo.Context, molecule: Molecule,
+    segment: tuple[tuple[float, float], int, tuple[int, ...]], layer: int,
+    components: list[int], halos: list, component_labels: dict,
+    selected_bond: int | None, selected_bonds: set[int] | None,
+) -> None:
+    """Draw an η-coordination group as one dashed line from the ligand centroid to the metal."""
+    (center_x, center_y), metal_index, bond_indices = segment
+    metal = molecule.atoms[metal_index]
+    if math.hypot(metal.x - center_x, metal.y - center_y) < 1:
+        return
+    bond_width = molecule.bond_line_width(bond_indices[0])
+    padding = bond_width + 10
+    bounds = (
+        min(center_x, metal.x) - padding, min(center_y, metal.y) - padding,
+        max(center_x, metal.x) + padding, max(center_y, metal.y) + padding,
+    )
+    context.save()
+    clip_molecular_atom_labels(
+        context, molecule, layer, bounds, component_labels.get(components[metal_index], []),
+    )
+    if selected_bond in bond_indices or (
+        selected_bonds is not None and selected_bonds & set(bond_indices)
+    ):
+        context.set_source_rgba(0.16, 0.53, 0.78, 0.28)
+        context.set_line_width(max(9, bond_width + 6))
+        context.move_to(center_x, center_y)
+        context.line_to(metal.x, metal.y)
+        context.stroke()
+    set_source_color(context, molecule.bonds[bond_indices[0]].color)
+    context.set_line_width(bond_width)
+    context.set_line_cap(cairo.LINE_CAP_BUTT)
+    context.set_dash([6.0 * bond_width / DEFAULT_BOND_WIDTH, 4.5 * bond_width / DEFAULT_BOND_WIDTH])
+    context.move_to(center_x, center_y)
+    context.line_to(metal.x, metal.y)
+    context.stroke()
+    context.restore()
+
+
 def molecular_bond_halos(
     molecule: Molecule, components: list[int], aromatic_bonds: set[tuple[int, int]],
     bond_indices: set[int] | None,
 ) -> list[MolecularBondHalo]:
     halos = []
     for index, bond in enumerate(molecule.bonds):
-        if bond_indices is not None and index not in bond_indices:
+        if bond_indices is not None and index not in bond_indices or bond.stereo == "haptic":
             continue
         first, second = molecule.atoms[bond.first], molecule.atoms[bond.second]
         if first.x == second.x and first.y == second.y:
@@ -813,7 +1148,7 @@ def molecular_bond_halos(
         elif edge in aromatic_bonds and bond.order > 1:
             extent = 4.2
         else:
-            extent = {1: 0, 2: 3.4, 3: 6.8}[bond.order + int(bond.partial)] * spread
+            extent = {1: 0, 2: DOUBLE_BOND_SPACING, 3: 6.8}[bond.order + int(bond.partial)] * spread
         halos.append(MolecularBondHalo(
             components[bond.first], bond.layer, index, (bond.first, bond.second),
             (first.x, first.y), (second.x, second.y),
@@ -934,7 +1269,7 @@ def atom_label_layout(
     scale = atom.label_scale * (atom.font_size or 15) / 15
     context.set_font_size(15 * scale)
     label_extents = context.text_extents(symbol)
-    parts = re.findall(r"\d+|\D+", symbol) if atom.label_kind == "group" else [symbol]
+    parts = re.findall(r"\d+|\D+", symbol) if is_group_atom(atom) else [symbol]
     runs = [(part, 10 if part.isdigit() else 15) for part in parts]
     if subscript:
         runs.append((subscript, 10))
@@ -971,6 +1306,57 @@ def atom_label_layout(
         tuple((text, size, extents.x_advance) for text, size, extents in measured),
         bounds, (left - pad, top - pad, right + pad, bottom + pad),
     )
+
+
+def annotation_point(molecule: Molecule, index: int, kind: str, point: tuple[float, float]):
+    """Position of an atom's annotation; for lone pairs, the pair nearest ``point``."""
+    if kind == "lone_pairs" and molecule.atoms[index].lone_pairs:
+        pair = molecule.nearest_lone_pair(index, *point)
+        return molecule.lone_pair_positions(index)[pair][:2]
+    return molecule.atom_annotation_position(index, kind)
+
+
+def lone_pair_hydrogen_counts(molecule: Molecule, index: int) -> list[int]:
+    """Implicit hydrogen counts as they will be once ``index`` carries a lone pair."""
+    preview = Molecule()
+    preview._restore(molecule.snapshot())
+    preview.atoms[index].lone_pairs += 1
+    return implicit_hydrogen_counts(preview)
+
+
+def lone_pair_label_bounds(
+    molecule: Molecule, index: int, hydrogens: list[int] | None = None, extra_pairs: int = 1,
+) -> tuple[float, ...]:
+    """Label box and element-letter center, relative to the atom, once it has a lone pair."""
+    atom = molecule.atoms[index]
+    if hydrogens is None and not extra_pairs:
+        hydrogens = implicit_hydrogen_counts(molecule)
+    if hydrogens is None:
+        hydrogens = lone_pair_hydrogen_counts(molecule, index)
+    bonded = any(index in (bond.first, bond.second) for bond in molecule.bonds)
+    aromatic = any(index in cycle.atom_indices for cycle in molecule.aromatic_cycles)
+    context = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+    layout = atom_label_layout(
+        context, replace(atom, lone_pairs=atom.lone_pairs + extra_pairs), bonded, aromatic,
+        hydrogens[index] if index < len(hydrogens) else 0,
+    )
+    if layout is None:
+        return (0.0, 0.0, 0.0, 0.0)
+    left, top, right, bottom = layout.bounds
+    anchor_x, anchor_y = (left + right) / 2, (top + bottom) / 2
+    if atom.label_kind == "element" and layout.runs[0][0].startswith(atom.symbol):
+        # Labels such as "NH2" are centered as a whole; pairs belong to the element letter.
+        context.select_font_face(
+            atom.font_family or "Sans",
+            cairo.FONT_SLANT_ITALIC if atom.font_italic else cairo.FONT_SLANT_NORMAL,
+            cairo.FONT_WEIGHT_BOLD if atom.font_bold else cairo.FONT_WEIGHT_NORMAL,
+        )
+        context.set_font_size(15 * layout.scale)
+        extents = context.text_extents(atom.symbol)
+        anchor_x = layout.x + extents.x_bearing + extents.width / 2
+        anchor_y = layout.baseline + extents.y_bearing + extents.height / 2
+    return (left - atom.x, top - atom.y, right - atom.x, bottom - atom.y,
+            anchor_x - atom.x, anchor_y - atom.y)
 
 
 def clip_molecular_atom_labels(
@@ -1100,8 +1486,40 @@ def draw_molecule(
     context.set_line_cap(cairo.LINE_CAP_ROUND)
     context.set_line_join(cairo.LINE_JOIN_ROUND)
     context.set_line_width(2.4)
+    bond_neighbors: list[list[int]] = [[] for _ in molecule.atoms]
+    haptic_segments = (
+        haptic_bond_segments(molecule)
+        if any(bond.stereo == "haptic" for bond in molecule.bonds) else {}
+    )
+    for bond in molecule.bonds:
+        if bond.stereo == "haptic":
+            continue
+        if 0 <= bond.first < len(molecule.atoms) and 0 <= bond.second < len(molecule.atoms):
+            bond_neighbors[bond.first].append(bond.second)
+            bond_neighbors[bond.second].append(bond.first)
+    partial_sides = (
+        partial_bond_chain_sides(molecule, set(ring_inward) | aromatic_bonds)
+        if any(bond.partial for bond in molecule.bonds) else {}
+    )
+    labelled_atoms = {
+        index for index, atom in enumerate(molecule.atoms)
+        if not (
+            atom.symbol == "C" and atom.label_kind == "element" and not atom.show_label
+            and index in bonded_atoms and atom.formal_charge == 0
+            and (atom.lone_pairs == 0 or index in aromatic_atoms)
+            and atom.radical_electrons == 0 and atom.explicit_hydrogens == 0
+            and atom.chirality is None
+        )
+    }
     for index, bond in enumerate(molecule.bonds):
         if bond.layer != _layer or bond_indices is not None and index not in bond_indices:
+            continue
+        if bond.stereo == "haptic":
+            if index in haptic_segments:
+                draw_haptic_bond(
+                    context, molecule, haptic_segments[index], _layer, components, halos,
+                    component_labels, selected_bond, selected_bonds,
+                )
             continue
         first = molecule.atoms[bond.first]
         second = molecule.atoms[bond.second]
@@ -1136,6 +1554,25 @@ def draw_molecule(
             context.line_to(second.x, second.y)
             context.stroke()
             context.set_line_width(bond_width)
+        if bond.stereo == "front":
+            set_source_color(context, bond.color)
+            context.move_to(first.x, first.y)
+            context.line_to(second.x, second.y)
+            context.stroke()
+            out_x, out_y = front_face_direction(molecule, index, nx, ny)
+            depth = 6.5 * spread
+            first_depth = depth * molecule.atom_has_other_front_bond(bond.first, index)
+            second_depth = depth * molecule.atom_has_other_front_bond(bond.second, index)
+            context.move_to(first.x, first.y)
+            context.line_to(second.x, second.y)
+            context.line_to(second.x + out_x * second_depth, second.y + out_y * second_depth)
+            context.line_to(first.x + out_x * first_depth, first.y + out_y * first_depth)
+            context.close_path()
+            context.fill_preserve()
+            context.set_line_width(1.0)
+            context.stroke()
+            context.restore()
+            continue
         if bond.stereo == "wedge":
             set_source_color(context, bond.color)
             context.move_to(first.x, first.y)
@@ -1177,31 +1614,38 @@ def draw_molecule(
             context.restore()
             continue
         edge = tuple(sorted((bond.first, bond.second)))
+        line_count = bond.order + int(bond.partial)
         if edge in aromatic_bonds:
-            offsets = (0,)
-        elif edge in ring_inward:
+            lines = [(0.0, 0.0, 0.0)]
+        elif line_count == 2:
+            lines = double_bond_lines(
+                molecule, index, bond_neighbors, ring_inward.get(edge), labelled_atoms,
+                # Short bonds (e.g. toolbar ring icons) keep the ACS 18% spacing ratio.
+                min(DOUBLE_BOND_SPACING * spread, max(0.18 * length, bond_width + 1.8)),
+                partial_sides.get(index),
+            )
+        elif line_count == 3 and edge in ring_inward:
             direction = ring_inward[edge]
             inward_offset = direction[0] * nx + direction[1] * ny
-            offsets = (0,) + tuple(
-                inward_offset * 3.4 * spread * step
-                for step in range(1, bond.order + int(bond.partial))
-            )
+            lines = [(inward_offset * 3.4 * spread * step, 0.0, 0.0) for step in range(3)]
         else:
-            offsets = {
-                1: (0,), 2: (-3.4 * spread, 3.4 * spread),
-                3: (-5.2 * spread, 0, 5.2 * spread),
-            }[bond.order + int(bond.partial)]
+            # The dashed (last) line of a 2.5 bond follows its chain's side.
+            outer = 5.2 * spread * partial_sides.get(index, 1)
+            lines = [(offset, 0.0, 0.0) for offset in {
+                1: (0,), 3: (-outer, 0, outer),
+            }[line_count]]
         set_source_color(context, bond.color)
-        for line_index, offset in enumerate(offsets):
-            dashed = bond.partial and line_index == len(offsets) - 1
+        for line_index, (offset, start_trim, end_trim) in enumerate(lines):
+            dashed = bond.partial and line_index == len(lines) - 1
             if dashed:
                 context.set_dash((5.0 * spread, 5.0 * spread))
-            trim = min(max(7.0 * spread, bond_width / 2 + 3.0), length * 0.25) if dashed else 0
+                dash_trim = min(max(7.0 * spread, bond_width / 2 + 3.0), length * 0.25)
+                start_trim, end_trim = max(start_trim, dash_trim), max(end_trim, dash_trim)
             ux, uy = dx / length, dy / length
-            context.move_to(first.x + nx * offset + ux * trim,
-                            first.y + ny * offset + uy * trim)
-            context.line_to(second.x + nx * offset - ux * trim,
-                            second.y + ny * offset - uy * trim)
+            context.move_to(first.x + nx * offset + ux * start_trim,
+                            first.y + ny * offset + uy * start_trim)
+            context.line_to(second.x + nx * offset - ux * end_trim,
+                            second.y + ny * offset - uy * end_trim)
             context.stroke()
             if dashed:
                 context.set_dash(())
@@ -1298,6 +1742,9 @@ def draw_molecule(
         radius = min(
             math.hypot(atom.x - center_x, atom.y - center_y) for atom in atoms
         ) * 0.52
+        ellipse = flattened_ring_ellipse(atoms, center_x, center_y)
+        if ellipse is not None:
+            radius = ellipse[0]
         context.save()
         clip_behind_molecular_bonds(
             context, components[cycle.atom_indices[0]], _layer,
@@ -1307,7 +1754,17 @@ def draw_molecule(
             shared_atoms=cycle.atom_indices,
         )
         context.set_line_width(1.6 * molecule.bond_width / DEFAULT_BOND_WIDTH)
-        context.arc(center_x, center_y, radius, 0, math.tau)
+        if ellipse is None:
+            context.arc(center_x, center_y, radius, 0, math.tau)
+        else:
+            # Rings drawn in perspective (e.g. metallocene Cp rings) get a matching ellipse.
+            major, minor, angle = ellipse
+            context.save()
+            context.translate(center_x, center_y)
+            context.rotate(angle)
+            context.scale(1.0, minor / major)
+            context.arc(0, 0, major, 0, math.tau)
+            context.restore()
         context.stroke()
         context.restore()
 
@@ -1342,6 +1799,9 @@ def draw_molecule(
                 bracket.color,
                 bracket.kind,
                 bracket.size_scale,
+                bracket.dashed,
+                bracket.shadow,
+                bracket.filled,
             )
             context.restore()
         for stroke in molecule.strokes:
@@ -1358,12 +1818,12 @@ def draw_molecule(
             and not (atom.radical_electrons and atom.radical_layer == _layer)):
             continue
         atom_points = [(atom.x, atom.y)]
-        if atom.lone_pairs:
-            atom_points.append(molecule.atom_annotation_position(index, "lone_pairs"))
+        lone_pair_positions = molecule.lone_pair_positions(index) if atom.lone_pairs else []
+        atom_points.extend((x, y) for x, y, _ in lone_pair_positions)
         if atom.radical_electrons:
             atom_points.append(molecule.atom_annotation_position(index, "radical_electrons"))
         padding = max(20 * atom.label_scale * (len(atom.symbol) + 2),
-                      10 * atom.lone_pair_scale * (atom.lone_pairs + 1),
+                      10 * atom.lone_pair_scale,
                       10 * atom.radical_scale * (atom.radical_electrons + 1), 18)
         context.save()
         clip_behind_molecular_bonds(
@@ -1418,30 +1878,27 @@ def draw_molecule(
                 context.fill()
 
         if atom.lone_pairs and atom.lone_pair_layer == _layer:
-            pair_x, pair_y = molecule.atom_annotation_position(index, "lone_pairs")
-            context.save()
-            context.translate(pair_x, pair_y)
-            context.rotate(math.radians(atom.lone_pair_rotation))
-            context.scale(atom.lone_pair_scale, atom.lone_pair_scale)
             set_source_color(context, atom.color)
-            for pair in range(atom.lone_pairs):
-                center_x = (pair - (atom.lone_pairs - 1) / 2) * 5
-                for dot_y in (-2, 2):
-                    context.arc(center_x, dot_y, 1.4, 0, math.tau)
+            for pair_x, pair_y, orientation in lone_pair_positions:
+                # The dots sit side by side, tangential to the atom at zero rotation.
+                context.save()
+                context.translate(pair_x, pair_y)
+                context.rotate(math.radians(orientation))
+                context.scale(atom.lone_pair_scale, atom.lone_pair_scale)
+                for dot_y in (-LONE_PAIR_DOT_SPACING, LONE_PAIR_DOT_SPACING):
+                    context.arc(0, dot_y, LONE_PAIR_DOT_RADIUS, 0, math.tau)
                     context.fill()
-            context.restore()
+                context.restore()
         if atom.radical_electrons and atom.radical_layer == _layer:
-            radical_x, radical_y = molecule.atom_annotation_position(
-                index, "radical_electrons"
-            )
+            radical_x, radical_y, radical_orientation = molecule.radical_placement(index)
             context.save()
             context.translate(radical_x, radical_y)
-            context.rotate(math.radians(atom.radical_rotation))
+            context.rotate(math.radians(radical_orientation))
             context.scale(atom.radical_scale, atom.radical_scale)
             set_source_color(context, atom.color)
             for electron in range(atom.radical_electrons):
-                dot_x = (electron - (atom.radical_electrons - 1) / 2) * 5
-                context.arc(dot_x, 0, 1.7, 0, math.tau)
+                dot_x = (electron - (atom.radical_electrons - 1) / 2) * RADICAL_DOT_SPACING
+                context.arc(dot_x, 0, RADICAL_DOT_RADIUS, 0, math.tau)
                 context.fill()
             context.restore()
         if (atom.chirality and atom.layer == _layer
@@ -1650,11 +2107,12 @@ def selection_rotation_geometry(
         atom = molecule.atoms[index]
         for kind, present in (
             ("charge", atom.formal_charge),
-            ("lone_pairs", atom.lone_pairs),
             ("radical_electrons", atom.radical_electrons),
         ):
             if present:
                 points.append(molecule.atom_annotation_position(index, kind))
+        if atom.lone_pairs:
+            points.extend((x, y) for x, y, _ in molecule.lone_pair_positions(index))
     for kind, index in objects:
         points.extend(molecule.object_points(kind, index))
     if anchor_bond is not None:
@@ -1708,6 +2166,15 @@ def stacked_hit(molecule: Molecule, point: tuple[float, float],
         bond = (molecule.nearest_bond(*point, layer=layer, components=components)
                 if mode != "atom" else None)
         molecular_hits = []
+        if charge is not None and annotation is not None:
+            # Marks around one atom can sit close together; pick the one clicked on.
+            charge_distance = math.dist(point, annotation_point(molecule, charge[0], charge[1], point))
+            other_distance = math.dist(
+                point, annotation_point(molecule, annotation[0], annotation[1], point))
+            if other_distance < charge_distance:
+                charge = None
+            else:
+                annotation = None
         if charge is not None:
             molecular_hits.append(((components[charge[0]], 2, charge[0], 0), (charge[1], charge[0])))
         if annotation is not None:
@@ -1810,11 +2277,15 @@ def render_drawing(
     return data[:33] + struct.pack(">I", 9) + chunk + struct.pack(">I", zlib.crc32(chunk)) + data[33:]
 
 
+WINDOW_SCREEN_MARGIN = 80
+WINDOW_MIN_HEIGHT = 680
+
+
 class MoleculeWindow(Adw.ApplicationWindow):
     def __init__(self, application: Adw.Application) -> None:
         super().__init__(application=application, title="JDRaw")
         self.set_default_size(1440, 920)
-        self.set_size_request(980, 680)
+        self.set_size_request(980, WINDOW_MIN_HEIGHT)
         self.molecule = Molecule()
         self.input_executor = ThreadPoolExecutor(max_workers=1)
         self.tool = "bond"
@@ -1824,10 +2295,16 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.bond_partial = False
         self.bond_stereo = "plain"
         self.standard_bond_placement = True
+        self.click_bond_placement = False
         self.ring_template = "cyclohexane"
         self.cp_metal = "Fe"
         self.arrow_type = "reaction"
         self.bracket_kind = "square-pair"
+        self.shape_kind = "rectangle"
+        self.metallocene_kind = "staggered"
+        self.shape_dashed = False
+        self.shape_shadow = False
+        self.shape_filled = False
         self.arrow_curvature = 0.4
         self.orbital_kind = "p"
         self.orbital_appearance = "black-white"
@@ -1836,6 +2313,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.custom_cmyk = (0.0, 0.0, 0.0, 100.0)
         self.custom_color = cmyk_to_rgb_hex(*self.custom_cmyk)
         self.selection_mode = "rectangle"
+        self.rotation_selection_mode = "rectangle"
         self.zoom = 1.0
         self.pan_x = 0.0
         self.pan_y = 0.0
@@ -1862,9 +2340,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
             tuple[float, ...],
         ] | None = None
         self.rotation_drag_angle = 0.0
-        self.rotation_3d_drag: set[int] | None = None
+        self.rotation_3d_drag: Rotation3DDrag | None = None
+        self.rotation_3d_error: str | None = None
         self.drag_annotation: tuple[int, str] | None = None
         self.drag_annotation_position: tuple[float, float] | None = None
+        self.drag_annotation_pair: tuple[int, tuple[float, float]] | None = None
+        self.lone_pair_drag: tuple[int, int, tuple[float, float], list[int]] | None = None
         self.drag_orbital: int | None = None
         self.drag_orbital_mode: str | None = None
         self.drag_orbital_geometry: tuple[float, float, float, float, float] | None = None
@@ -1891,6 +2372,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.session_path: str | None = None
         self._native_file_choosers: set[Gtk.FileChooserNative] = set()
         self._build_ui()
+        self._fit_default_height()
         self._update_ui()
         self._saved_session = encode_session(self._capture_session())
         self.connect("close-request", self._close_requested)
@@ -1929,6 +2411,18 @@ class MoleculeWindow(Adw.ApplicationWindow):
         file_popover.set_child(file_options)
         file_button.set_popover(file_popover)
         header.pack_start(file_button)
+        self.help_menu_button = Gtk.MenuButton(label="Help")
+        help_popover = Gtk.Popover()
+        help_options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.help_menu_item = Gtk.Button(label="JDRaw Help…  F1")
+        self.help_menu_item.add_css_class("flat")
+        self.help_menu_item.connect(
+            "clicked", lambda _button: (help_popover.popdown(), self._show_help())
+        )
+        help_options.append(self.help_menu_item)
+        help_popover.set_child(help_options)
+        self.help_menu_button.set_popover(help_popover)
+        header.pack_start(self.help_menu_button)
         self.undo_button = self._icon_button("edit-undo-symbolic", "Undo  Ctrl+Z")
         self.undo_button.connect("clicked", lambda *_: self._history_action("undo"))
         header.pack_start(self.undo_button)
@@ -1945,11 +2439,29 @@ class MoleculeWindow(Adw.ApplicationWindow):
         input_button.set_tooltip_text("Add a molecule from SMILES or an IUPAC name")
         input_button.connect("clicked", self._show_molecule_input)
         header.pack_start(input_button)
-        cleanup_button = Gtk.Button(label="Clean up")
+        cleanup_button = Gtk.MenuButton(label="Clean up")
         cleanup_button.set_tooltip_text(
-            "Standardize bond lengths and angles (selected atoms only, if a group is selected)"
+            "Choose flat 2D, chair 2D, or optimized 3D cleanup"
         )
-        cleanup_button.connect("clicked", self._clean_up)
+        cleanup_popover = Gtk.Popover()
+        cleanup_options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        for label, mode in (
+            ("2D standard (flat rings)", "flat"),
+            ("2D cyclohexane chairs", "chair"),
+            ("3D optimized conformer", "3d"),
+        ):
+            option = Gtk.Button(label=label)
+            option.add_css_class("flat")
+            option.connect(
+                "clicked",
+                lambda _button, selected_mode=mode: (
+                    cleanup_popover.popdown(), self._clean_up(selected_mode)
+                ),
+            )
+            cleanup_options.append(option)
+        cleanup_popover.set_child(cleanup_options)
+        cleanup_button.set_popover(cleanup_popover)
+        self.cleanup_button = cleanup_button
         header.pack_end(cleanup_button)
         export_button = Gtk.MenuButton(label="Export")
         export_button.add_css_class("suggested-action")
@@ -1978,6 +2490,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
         export_popover.set_child(export_options)
         export_button.set_popover(export_popover)
         header.pack_end(export_button)
+        self.iupac_button = Gtk.Button(label="IUPAC")
+        self.iupac_button.set_tooltip_text("IUPAC name of the selected molecule (or the whole sketch)")
+        self.iupac_button.connect("clicked", self._show_iupac_name)
+        header.pack_end(self.iupac_button)
         root.append(header)
 
         body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -2024,6 +2540,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
         pan.connect("drag-end", self._pan_end)
         pan.connect("cancel", self._pan_cancel)
         self.canvas.add_controller(pan)
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._canvas_scroll)
+        self.canvas.add_controller(scroll)
+        self.canvas_scroll = scroll
         motion = Gtk.EventControllerMotion()
         motion.connect("motion", self._canvas_motion)
         motion.connect("leave", self._canvas_leave)
@@ -2085,6 +2605,20 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 preview.set_draw_func(self._draw_bracket_tool_preview)
                 self.bracket_tool_preview = preview
                 button.set_child(preview)
+            elif tool == "shape":
+                preview = Gtk.DrawingArea()
+                preview.set_content_width(28)
+                preview.set_content_height(24)
+                preview.set_draw_func(self._draw_shape_tool_preview)
+                self.shape_tool_preview = preview
+                button.set_child(preview)
+            elif tool == "metallocene":
+                preview = Gtk.DrawingArea()
+                preview.set_content_width(28)
+                preview.set_content_height(24)
+                preview.set_draw_func(self._draw_metallocene_tool_preview)
+                self.metallocene_tool_preview = preview
+                button.set_child(preview)
             elif tool.startswith("ring:") or tool == "benzene":
                 preview = Gtk.DrawingArea()
                 preview.set_content_width(28)
@@ -2126,6 +2660,15 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 glyph = Gtk.Label(label="Q")
                 glyph.add_css_class("text-tool-icon")
                 button.set_child(glyph)
+            elif tool in ("pen", "erase"):
+                preview = Gtk.DrawingArea()
+                preview.set_content_width(28)
+                preview.set_content_height(24)
+                preview.set_draw_func(
+                    self._draw_pen_tool_preview if tool == "pen"
+                    else self._draw_erase_tool_preview
+                )
+                button.set_child(preview)
             elif tool == "rotate-3d":
                 preview = Gtk.DrawingArea()
                 preview.set_content_width(28)
@@ -2144,10 +2687,16 @@ class MoleculeWindow(Adw.ApplicationWindow):
             button.set_tooltip_text(
                 "Text or atom label" if tool == "text"
                 else "Square brackets · double-click for bracket types"
-                if tool == "bracket" else label
+                if tool == "bracket"
+                else "Rectangle · double-click for shapes and lines"
+                if tool == "shape"
+                else f"{dict(METALLOCENE_CHOICES)[self.metallocene_kind]} · "
+                "double-click for metallocene types"
+                if tool == "metallocene" else label
             )
             button.connect("toggled", self._tool_toggled, tool)
-            if tool in ("select", "bond", "charge", "arrow", "bracket", "orbital"):
+            if tool in ("select", "bond", "charge", "arrow", "bracket", "shape", "orbital",
+                        "metallocene", "rotate-3d"):
                 double_click = Gtk.GestureClick()
                 double_click.set_button(Gdk.BUTTON_PRIMARY)
                 double_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -2161,10 +2710,13 @@ class MoleculeWindow(Adw.ApplicationWindow):
         top_row.append(self._build_formatting_panel())
         sidebar.append(top_row)
         self._build_selection_mode_popover()
+        self._build_rotation_selection_mode_popover()
         self._build_bond_style_popover()
         self._build_atom_modifier_popover()
         self._build_arrow_type_popover()
         self._build_bracket_type_popover()
+        self._build_shape_type_popover()
+        self._build_metallocene_popover()
         self._build_orbital_choice_popover()
 
         sidebar.append(self._section_label("OBJECT"))
@@ -2224,6 +2776,14 @@ class MoleculeWindow(Adw.ApplicationWindow):
         )
         sidebar.append(self.standard_bond_button)
 
+        self.click_bond_button = Gtk.CheckButton(label="Click to add bonds")
+        self.click_bond_button.set_margin_start(18)
+        self.click_bond_button.set_tooltip_text(
+            "Click to add a bond at 120° increments; drag to draw a bond as usual."
+        )
+        self.click_bond_button.connect("toggled", self._set_click_bond_placement)
+        sidebar.append(self.click_bond_button)
+
         sidebar.append(self._section_label("BOND STEREOCHEMISTRY"))
         self.bond_stereo_dropdown = Gtk.DropDown.new_from_strings(
             [label for _, label in BOND_STEREO_CHOICES]
@@ -2245,7 +2805,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
 
         sidebar.append(self._section_label("CURVED ARROW BEND"))
         self.arrow_curvature_scale = Gtk.Scale.new_with_range(
-            Gtk.Orientation.HORIZONTAL, -1.0, 1.0, 0.05
+            Gtk.Orientation.HORIZONTAL, -MAX_ARROW_CURVATURE, MAX_ARROW_CURVATURE, 0.05
         )
         self.arrow_curvature_scale.set_margin_start(18)
         self.arrow_curvature_scale.set_margin_end(18)
@@ -2300,38 +2860,31 @@ class MoleculeWindow(Adw.ApplicationWindow):
         custom_button.connect("clicked", self._show_custom_color_dialog)
         color_grid.attach(custom_button, 1, custom_row, 2, 1)
         sidebar.append(color_grid)
-
-        tip = Gtk.Label(
-            label="Drag bonds or click endpoints to extend a chain. "
-            "Click atoms to attach rings; click bonds to fuse them.",
-            wrap=True,
-            xalign=0,
-        )
-        tip.add_css_class("sidebar-tip")
-        tip.set_margin_start(18)
-        tip.set_margin_end(18)
-        tip.set_margin_top(22)
-        sidebar.append(tip)
-        spacer = Gtk.Box()
-        spacer.set_vexpand(True)
-        sidebar.append(spacer)
-        shortcuts = Gtk.Label(
-            label="V Select · B Bond · A Atom · R Ring · Q Pen · J Bracket\n"
-            "1/2/3 Bond order · W/H wedge/hash\n"
-            "Type an element on a selected atom\n"
-            "Esc cancel · Ctrl+Z undo · Ctrl+Shift+Z redo",
-            justify=Gtk.Justification.CENTER,
-        )
-        shortcuts.add_css_class("shortcut-hint")
-        shortcuts.set_margin_bottom(16)
-        sidebar.append(shortcuts)
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroller.set_size_request(218, -1)
         scroller.set_hexpand(False)
         scroller.set_vexpand(True)
+        # Its natural height is the full sidebar, so the window can open tall enough to show it.
+        scroller.set_propagate_natural_height(True)
         scroller.set_child(sidebar)
         return scroller
+
+    def _fit_default_height(self) -> None:
+        """Open tall enough to show the whole tool panel, down to its colour grid."""
+        content = self.get_content()
+        if content is None:
+            return
+        _, needed, _, _ = content.measure(Gtk.Orientation.VERTICAL, -1)
+        monitor_height = None
+        display = Gdk.Display.get_default()
+        monitors = display.get_monitors() if display is not None else None
+        if monitors is not None and monitors.get_n_items():
+            monitor_height = max(
+                monitors.get_item(i).get_geometry().height
+                for i in range(monitors.get_n_items()))
+        width, height = self.get_default_size()
+        self.set_default_size(width, fitted_window_height(needed, height, monitor_height))
 
     BOND_WIDTHS = (0.5, 1.0, 1.5, 2.0, 2.4, 3.0, 4.0, 6.0)
     FONT_SIZES = (6, 8, 10, 11, 12, 18, 24, 36, 48)
@@ -2404,6 +2957,22 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.bond_width_dropdown.connect("notify::selected", self._bond_width_chosen)
         width_row.append(self.bond_width_dropdown)
         column.append(width_row)
+
+        mark_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        mark_row.append(Gtk.Label(label="Mark size (%)"))
+        self.annotation_size_spin = Gtk.SpinButton.new_with_range(1, 10000, 5)
+        self.annotation_size_spin.set_digits(2)
+        self.annotation_size_spin.set_width_chars(6)
+        self.annotation_size_spin.set_numeric(True)
+        self.annotation_size_spin.set_value(100)
+        self.annotation_size_spin.set_sensitive(False)
+        self.annotation_size_spin.set_tooltip_text(
+            "Select a charge, radical or lone pair to change its size."
+        )
+        self.annotation_size_spin.connect("value-changed", self._annotation_size_changed)
+        self.annotation_size_spin.connect("activate", self._annotation_size_activated)
+        mark_row.append(self.annotation_size_spin)
+        column.append(mark_row)
 
         vertex_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         vertex_row.append(Gtk.Label(label="Vertices"))
@@ -2497,6 +3066,26 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self.molecule.bond_width = width
         self._update_ui()
 
+    def _annotation_size_changed(self, spin: Gtk.SpinButton) -> None:
+        if self._syncing_format:
+            return
+        objects = {
+            item for item in self.selected_objects if item[0] in ATOM_ANNOTATION_SCALE_FIELDS
+        }
+        if not objects:
+            return
+        try:
+            changed = self.molecule.set_atom_annotation_size(objects, spin.get_value() / 100)
+        except ValueError as error:
+            self.status_text.set_text(str(error))
+            return
+        if changed:
+            self._update_ui()
+
+    def _annotation_size_activated(self, spin: Gtk.SpinButton) -> None:
+        spin.update()
+        self._annotation_size_changed(spin)
+
     @staticmethod
     def _draw_vertex_style_icon(
         _area, context: cairo.Context, width: int, height: int, dotted: bool
@@ -2567,6 +3156,28 @@ class MoleculeWindow(Adw.ApplicationWindow):
         )
         self._syncing_format = True
         try:
+            marks = sorted(
+                (kind, index) for kind, index in self.selected_objects
+                if kind in ATOM_ANNOTATION_SCALE_FIELDS and 0 <= index < len(self.molecule.atoms)
+                and getattr(self.molecule.atoms[index], "formal_charge" if kind == "charge" else kind)
+            )
+            self.annotation_size_spin.set_sensitive(bool(marks))
+            if marks:
+                sizes = [
+                    getattr(self.molecule.atoms[index], ATOM_ANNOTATION_SCALE_FIELDS[kind])
+                    for kind, index in marks
+                ]
+                self.annotation_size_spin.set_value(sizes[0] * 100)
+                self.annotation_size_spin.set_tooltip_text(
+                    "Selected marks have mixed sizes; the first is shown. "
+                    "Enter a percentage and press Enter to set them all."
+                    if any(size != sizes[0] for size in sizes[1:])
+                    else "Set the size of selected charges, radicals and lone pairs."
+                )
+            else:
+                self.annotation_size_spin.set_tooltip_text(
+                    "Select a charge, radical or lone pair to change its size."
+                )
             for button in self.vertex_style_buttons.values():
                 button.set_sensitive(bool(vertex_atoms) or not other_selection)
             styles = {self.molecule.atoms[index].show_vertex for index in vertex_atoms}
@@ -2707,29 +3318,6 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.annotation_count = self._stat_row(panel, "Annotations", "0")
         self.element_summary = self._stat_row(panel, "Elements", "—")
 
-        panel.append(self._section_label("QUICK HELP"))
-        help_label = Gtk.Label(
-            label="Bond  ·  Click two canvas points to connect\n"
-            "Atom  ·  Click to place\n"
-            "Ring  ·  Double-click for pictured templates, then click\n"
-            "Text  ·  Click to add or edit a label\n"
-            "Arrow  ·  Double-click tool to choose, then drag\n"
-            "Orbital  ·  Double-click tool for pictured choices, then click\n"
-            "Bracket/Pen  ·  Drag to draw\n"
-            "Select  ·  Click arrows or drag atoms/charge annotations\n"
-            "Stereo  ·  Draw wedges from center outward\n"
-            "Color  ·  Select an arrow, then choose a color; click atoms/bonds to paint\n"
-            "Clean up  ·  Standardize geometry (selection only if a group is selected)\n"
-            "Erase  ·  Click an atom to remove",
-            xalign=0,
-            wrap=True,
-            justify=Gtk.Justification.LEFT,
-        )
-        help_label.set_max_width_chars(30)
-        help_label.add_css_class("quick-help")
-        help_label.set_margin_start(18)
-        help_label.set_margin_end(18)
-        panel.append(help_label)
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroller.set_size_request(248, -1)
@@ -2804,6 +3392,27 @@ class MoleculeWindow(Adw.ApplicationWindow):
             previous = button
         self.selection_mode_popover.set_child(choices)
         self.selection_mode_popover.set_parent(self.tool_buttons["select"])
+
+    def _build_rotation_selection_mode_popover(self) -> None:
+        self.rotation_selection_mode_popover = Gtk.Popover()
+        self.rotation_selection_mode_popover.set_position(Gtk.PositionType.BOTTOM)
+        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        for setter in (choices.set_margin_top, choices.set_margin_bottom,
+                       choices.set_margin_start, choices.set_margin_end):
+            setter(6)
+        self.rotation_selection_buttons: dict[str, Gtk.ToggleButton] = {}
+        previous = None
+        for mode, label in SELECTION_MODES[:2]:
+            button = Gtk.ToggleButton(label=label)
+            button.set_group(previous)
+            button.set_halign(Gtk.Align.FILL)
+            button.set_active(mode == self.rotation_selection_mode)
+            button.connect("clicked", self._choose_rotation_selection_mode, mode)
+            choices.append(button)
+            self.rotation_selection_buttons[mode] = button
+            previous = button
+        self.rotation_selection_mode_popover.set_child(choices)
+        self.rotation_selection_mode_popover.set_parent(self.tool_buttons["rotate-3d"])
 
     def _build_bond_style_popover(self) -> None:
         self.bond_style_popover = Gtk.Popover()
@@ -2914,6 +3523,184 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.bracket_tool_preview.queue_draw()
         self.bracket_type_popover.popdown()
         self._update_ui()
+
+    def _build_shape_type_popover(self) -> None:
+        self.shape_type_popover = Gtk.Popover()
+        self.shape_type_popover.set_position(Gtk.PositionType.BOTTOM)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for margin in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{margin}")(6)
+        grid = Gtk.Grid()
+        grid.set_column_spacing(4)
+        grid.set_row_spacing(4)
+        self.shape_choice_previews = []
+        for index, (kind, label) in enumerate(SHAPE_CHOICES):
+            button = Gtk.Button()
+            preview = Gtk.DrawingArea()
+            preview.set_content_width(36)
+            preview.set_content_height(30)
+            preview.set_draw_func(self._draw_shape_choice_preview, kind)
+            self.shape_choice_previews.append(preview)
+            button.set_child(preview)
+            button.set_tooltip_text(label)
+            button.connect("clicked", self._choose_shape_type, kind)
+            grid.attach(button, index % 5, index // 5, 1, 1)
+        box.append(grid)
+        styles = Gtk.Box(spacing=4)
+        self.shape_style_buttons = {}
+        for name, label, tooltip in (
+            ("dashed", "Dashed", "Draw dashed outlines and lines"),
+            ("shadow", "Shadow", "Add a grey drop shadow"),
+            ("filled", "Filled", "Shade the inside of rectangles and ellipses"),
+        ):
+            toggle = Gtk.ToggleButton(label=label)
+            toggle.set_tooltip_text(tooltip)
+            toggle.set_active(getattr(self, f"shape_{name}"))
+            toggle.connect("toggled", self._toggle_shape_style, name)
+            self.shape_style_buttons[name] = toggle
+            styles.append(toggle)
+        box.append(styles)
+        hint = Gtk.Label(label="Hold Ctrl for squares, circles, circular arcs and 15° lines")
+        hint.add_css_class("dim-label")
+        hint.add_css_class("caption")
+        box.append(hint)
+        self.shape_type_popover.set_child(box)
+        self.shape_type_popover.set_parent(self.tool_buttons["shape"])
+
+    def _build_metallocene_popover(self) -> None:
+        self.metallocene_popover = Gtk.Popover()
+        self.metallocene_popover.set_position(Gtk.PositionType.BOTTOM)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for margin in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{margin}")(6)
+        row = Gtk.Box(spacing=4)
+        for kind, label in METALLOCENE_CHOICES:
+            button = Gtk.Button()
+            preview = Gtk.DrawingArea()
+            preview.set_content_width(60)
+            preview.set_content_height(64)
+            preview.set_draw_func(self._draw_metallocene_preview, kind)
+            button.set_child(preview)
+            button.set_tooltip_text(label)
+            button.connect("clicked", self._choose_metallocene_kind, kind)
+            row.append(button)
+        box.append(row)
+        hint = Gtk.Label(
+            label="η⁵-Cp rings · change Fe or ring atoms afterwards like any other atom"
+        )
+        hint.add_css_class("dim-label")
+        hint.add_css_class("caption")
+        box.append(hint)
+        self.metallocene_popover.set_child(box)
+        self.metallocene_popover.set_parent(self.tool_buttons["metallocene"])
+
+    def _draw_metallocene_preview(self, _area, context, width, height, kind) -> None:
+        preview = Molecule()
+        preview.add_metallocene(width / 2, height / 2, kind)
+        preview.clear_selection()
+        x_values = [atom.x for atom in preview.atoms]
+        y_values = [atom.y for atom in preview.atoms]
+        span_x = max(x_values) - min(x_values) + 6
+        span_y = max(y_values) - min(y_values) + 14
+        if height > 30:
+            # Popover choices share the sandwich scale so the three templates compare directly.
+            reference = Molecule()
+            reference.add_metallocene(0, 0, "staggered")
+            span_y = max(atom.y for atom in reference.atoms) - min(
+                atom.y for atom in reference.atoms) + 14
+        zoom = min((width - 2) / span_x, (height - 2) / span_y, 1.0)
+        center_y = (max(y_values) + min(y_values)) / 2
+        context.save()
+        context.translate(0, (height / 2 - center_y) * zoom)
+        draw_molecule(
+            context, width, height, preview, zoom, grid=False, show_selection=False,
+            paint_background=False, draw_annotations=False,
+        )
+        context.restore()
+
+    def _draw_metallocene_tool_preview(self, area, context, width, height) -> None:
+        self._draw_metallocene_preview(area, context, width, height, self.metallocene_kind)
+
+    def _choose_metallocene_kind(self, _button, kind: str) -> None:
+        if kind not in METALLOCENE_KINDS:
+            raise ValueError(f"Unknown metallocene type: {kind}")
+        self.metallocene_kind = kind
+        self.tool_buttons["metallocene"].set_active(True)
+        self.tool_buttons["metallocene"].set_tooltip_text(
+            f"{dict(METALLOCENE_CHOICES)[kind]} · double-click for metallocene types"
+        )
+        self.metallocene_tool_preview.queue_draw()
+        self.metallocene_popover.popdown()
+        self._update_ui()
+
+    def _shape_style(self) -> dict[str, bool]:
+        return {name: getattr(self, f"shape_{name}", False)
+                for name in ("dashed", "shadow", "filled")}
+
+    def _draw_shape_choice_preview(self, _area, context, width, height, kind) -> None:
+        if kind in LINE_SHAPE_KINDS:
+            coords = (5, height / 2, width - 5, height / 2)
+        elif kind.startswith("arc"):
+            arc_width = width - 10
+            arc_height = min(height - 8, arc_width * arc_aspect(kind))
+            arc_width = arc_height / arc_aspect(kind)
+            top = (height - arc_height) / 2
+            coords = ((width - arc_width) / 2, top, (width + arc_width) / 2, top + arc_height)
+        elif kind == "ellipse":
+            coords = (4, 6, width - 6, height - 8)
+        else:
+            coords = (5, 5, width - 7, height - 7)
+        style = self._shape_style()
+        if kind not in CLOSED_SHAPE_KINDS:
+            style["filled"] = False
+        draw_bracket(context, *coords, kind=kind, size_scale=0.6, line_width=1.6, **style)
+
+    def _draw_shape_tool_preview(self, area, context, width, height) -> None:
+        self._draw_shape_choice_preview(area, context, width, height, self.shape_kind)
+
+    def _choose_shape_type(self, _button, kind: str) -> None:
+        if kind not in SHAPE_KINDS:
+            raise ValueError(f"Unknown shape kind: {kind}")
+        self.shape_kind = kind
+        self.tool_buttons["shape"].set_active(True)
+        self.tool_buttons["shape"].set_tooltip_text(
+            f"{dict(SHAPE_CHOICES)[kind]} · double-click for shapes and lines"
+        )
+        self.shape_tool_preview.queue_draw()
+        self.shape_type_popover.popdown()
+        self._update_ui()
+
+    def _toggle_shape_style(self, button: Gtk.ToggleButton, name: str) -> None:
+        setattr(self, f"shape_{name}", button.get_active())
+        for preview in getattr(self, "shape_choice_previews", []):
+            preview.queue_draw()
+        if hasattr(self, "shape_tool_preview"):
+            self.shape_tool_preview.queue_draw()
+
+    def _constrained_shape_end(self, origin: tuple[float, float], end: tuple[float, float],
+                               constrain: bool) -> tuple[float, float]:
+        if not constrain:
+            return end
+        dx, dy = end[0] - origin[0], end[1] - origin[1]
+        kind = getattr(self, "shape_kind", "rectangle")
+        if kind in LINE_SHAPE_KINDS:
+            length = math.hypot(dx, dy)
+            angle = math.radians(round(math.degrees(math.atan2(dy, dx)) / 15) * 15)
+            return origin[0] + length * math.cos(angle), origin[1] + length * math.sin(angle)
+        aspect = arc_aspect(kind) if kind.startswith("arc") else 1.0
+        width = max(abs(dx), abs(dy) / aspect)
+        return (origin[0] + math.copysign(width, dx or 1),
+                origin[1] + math.copysign(width * aspect, dy or 1))
+
+    def _shape_drag_end_point(self, gesture, offset_x: float,
+                              offset_y: float) -> tuple[float, float]:
+        end = (self.shape_origin[0] + offset_x / self.zoom,
+               self.shape_origin[1] + offset_y / self.zoom)
+        if getattr(self, "tool", None) != "shape":
+            return end
+        state = gesture.get_current_event_state() if gesture is not None else 0
+        return self._constrained_shape_end(
+            self.shape_origin, end, bool(state & Gdk.ModifierType.CONTROL_MASK))
 
     def _build_orbital_choice_popover(self) -> None:
         self.orbital_choice_popover = Gtk.Popover()
@@ -3090,6 +3877,51 @@ class MoleculeWindow(Adw.ApplicationWindow):
         context.stroke()
         context.restore()
 
+    TOOL_ICON_LINE_WIDTH = 2.1  # matches the bond width of the ring template icons
+
+    def _draw_pen_tool_preview(
+        self, _area, context: cairo.Context, width: int, height: int
+    ) -> None:
+        context.save()
+        context.scale(width / 28, height / 24)
+        context.set_source_rgb(0.10, 0.12, 0.15)
+        context.set_line_width(MoleculeWindow.TOOL_ICON_LINE_WIDTH)
+        context.set_line_cap(cairo.LINE_CAP_ROUND)
+        context.set_line_join(cairo.LINE_JOIN_ROUND)
+        context.move_to(2.5, 15)
+        context.curve_to(5.5, 4, 10, 4, 11, 12)
+        context.curve_to(12, 20, 16.5, 20, 17.5, 12)
+        context.curve_to(18.5, 4, 23, 4, 25.5, 9.5)
+        context.stroke()
+        context.restore()
+
+    def _draw_erase_tool_preview(
+        self, _area, context: cairo.Context, width: int, height: int
+    ) -> None:
+        context.save()
+        context.scale(width / 28, height / 24)
+        context.set_source_rgb(0.10, 0.12, 0.15)
+        context.set_line_width(MoleculeWindow.TOOL_ICON_LINE_WIDTH)
+        context.set_line_cap(cairo.LINE_CAP_ROUND)
+        context.set_line_join(cairo.LINE_JOIN_ROUND)
+        # Lid with handle.
+        context.move_to(5.5, 6)
+        context.line_to(22.5, 6)
+        context.move_to(11, 6)
+        context.line_to(11.5, 3)
+        context.line_to(16.5, 3)
+        context.line_to(17, 6)
+        # Tapered can body with ribs.
+        context.move_to(7.5, 8.5)
+        context.line_to(9, 21.5)
+        context.line_to(19, 21.5)
+        context.line_to(20.5, 8.5)
+        for x in (11.5, 14, 16.5):
+            context.move_to(x - (14 - x) * 0.08, 10.5)
+            context.line_to(x - (14 - x) * 0.02, 19)
+        context.stroke()
+        context.restore()
+
     def _draw_3d_rotate_preview(
         self, _area, context: cairo.Context, width: int, height: int
     ) -> None:
@@ -3171,8 +4003,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self, _area, context: cairo.Context, width: int, height: int
     ) -> None:
         context.save()
+        # Strong bends are capped in the small button so the arc stays visible.
+        curvature = max(-1.25, min(1.25, self.arrow_curvature))
+        bulge = curvature * 18 * 0.75 if self.arrow_type == "curved" else 0
         context.translate(width / 2, height / 2)
         context.scale(0.55, 0.55)
+        context.translate(0, -bulge / 2)
         draw_arrow(
             context,
             ArrowAnnotation(
@@ -3181,7 +4017,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 20,
                 0,
                 self.arrow_type,
-                self.arrow_curvature,
+                curvature,
             ),
         )
         context.restore()
@@ -3195,14 +4031,16 @@ class MoleculeWindow(Adw.ApplicationWindow):
         choice: tuple[str, str, str],
     ) -> None:
         kind, appearance, phase_style = choice
+        natural_width, natural_height = ORBITAL_DEFAULT_SIZES[kind]
+        scale = min(min(34, width - 4) / natural_width, min(34, height - 4) / natural_height)
         draw_orbital(
             context,
             OrbitalAnnotation(
                 kind,
                 width / 2,
                 height / 2,
-                min(34, width - 4),
-                min(34, height - 4),
+                natural_width * scale,
+                natural_height * scale,
                 appearance,
                 phase_style=phase_style,
             ),
@@ -3263,6 +4101,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
         }
         if tool == "bracket":
             self.bracket_type_popover.popup()
+        elif tool == "shape":
+            self.shape_type_popover.popup()
+        elif tool == "metallocene":
+            self.metallocene_popover.popup()
+        elif tool == "rotate-3d":
+            self.rotation_selection_mode_popover.popup()
         else:
             popovers[tool].popup()
 
@@ -3272,6 +4116,14 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.selection_mode = mode
         self.tool_buttons["select"].set_active(True)
         self.selection_mode_popover.popdown()
+        self._update_ui()
+
+    def _choose_rotation_selection_mode(self, button: Gtk.ToggleButton, mode: str) -> None:
+        if not button.get_active():
+            return
+        self.rotation_selection_mode = mode
+        self.tool_buttons["rotate-3d"].set_active(True)
+        self.rotation_selection_mode_popover.popdown()
         self._update_ui()
 
     def _choose_bond_stereo(self, _button, selected: int) -> None:
@@ -3435,13 +4287,19 @@ class MoleculeWindow(Adw.ApplicationWindow):
             context.translate(width / 2, height / 2)
             context.scale(self.zoom, self.zoom)
             context.translate(-width / 2, -height / 2)
-            draw_bracket(
-                context,
-                *self.shape_origin,
-                *self.shape_preview,
-                self.active_color,
-                self.bracket_kind,
-            )
+            if self.tool == "shape":
+                draw_bracket(
+                    context, *self.shape_origin, *self.shape_preview, self.active_color,
+                    self.shape_kind, **self._shape_style(),
+                )
+            else:
+                draw_bracket(
+                    context,
+                    *self.shape_origin,
+                    *self.shape_preview,
+                    self.active_color,
+                    self.bracket_kind,
+                )
             context.restore()
         if self.text_box_origin is not None and self.text_box_preview is not None:
             context.save()
@@ -3476,7 +4334,9 @@ class MoleculeWindow(Adw.ApplicationWindow):
             context.scale(self.zoom, self.zoom)
             context.translate(-width / 2, -height / 2)
             context.set_source_rgba(0.17, 0.49, 0.72, 0.12)
-            if self.tool == "rotate-3d" or self.selection_mode == "rectangle":
+            mode = (self.rotation_selection_mode if self.tool == "rotate-3d"
+                    else self.selection_mode)
+            if mode == "rectangle":
                 x1, y1 = self.selection_origin
                 x2, y2 = self.selection_current
                 context.rectangle(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
@@ -3608,13 +4468,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
                     self.selected_bonds.clear()
                     self.molecule.select_atoms(set())
             elif extend:
-                self.selected_bond = None
-                selection = self.molecule.selected_atoms.copy()
-                if index in selection:
-                    selection.remove(index)
-                else:
-                    selection.add(index)
-                self.molecule.select_atoms(selection, index)
+                MoleculeWindow._toggle_atom_selection(self, index)
             else:
                 if index not in self.molecule.selected_atoms:
                     set_selected_objects(self, set())
@@ -3639,7 +4493,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
                              "radical_electrons": "radical_layer"}[hit[0]]
                     if (atom.layer == getattr(annotation_atom, field)
                         and math.dist(point, (atom.x, atom.y)) <
-                            math.dist(point, self.molecule.atom_annotation_position(hit[1], hit[0]))):
+                            math.dist(point, annotation_point(self.molecule, hit[1], hit[0], point))):
                         hit = ("atom", atom_index)
             if hit is not None:
                 kind, index = hit
@@ -3649,7 +4503,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 elif kind == "bond":
                     self.molecule.remove_selection(set(), {index}, set())
                 elif kind in ("charge", "lone_pairs", "radical_electrons"):
-                    self.molecule.remove_atom_annotation(index, kind)
+                    self.molecule.remove_atom_annotation(index, kind, point)
                 else:
                     self.molecule.remove_selection(set(), set(), {hit})
             self._update_ui()
@@ -3674,7 +4528,22 @@ class MoleculeWindow(Adw.ApplicationWindow):
             elif self.atom_modifier == "radical":
                 radical_electrons += 1
             else:
-                lone_pairs += 1
+                hydrogens = lone_pair_hydrogen_counts(self.molecule, index)
+                try:
+                    pair = self.molecule.add_lone_pair(
+                        index, label_bounds=lone_pair_label_bounds(self.molecule, index, hydrogens))
+                except ValueError as error:
+                    self._update_ui()
+                    self.status_text.set_text(str(error))
+                    return
+                # Holding the button after the click swings this pair around the atom.
+                self.lone_pair_drag = (index, pair, point, hydrogens)
+                self.molecule.clear_selection()
+                self._update_ui()
+                self.status_text.set_text(
+                    f"Applied lone pair to {atom.symbol}; hold and drag to rotate it"
+                )
+                return
             try:
                 self.molecule.set_atom_properties(
                     index,
@@ -3687,6 +4556,11 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 self._update_ui()
                 self.status_text.set_text(str(error))
                 return
+            if self.atom_modifier == "radical":
+                MoleculeWindow._place_new_radical(self, index, radical_electrons - 1)
+            elif formal_charge:
+                MoleculeWindow._place_new_charge(
+                    self, index, formal_charge + (-1 if self.atom_modifier == "positive" else 1))
             self.molecule.clear_selection()
             self._update_ui()
             label = ATOM_MODIFIER_LABELS[self.atom_modifier]
@@ -3713,6 +4587,20 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 self._update_ui()
                 self.status_text.set_text(str(error))
                 return
+            self.molecule.clear_selection()
+            self._update_ui()
+            return
+        if self.tool == "metallocene":
+            if (
+                self.molecule.nearest_atom(*point) is not None
+                or self.molecule.nearest_bond(*point) is not None
+            ):
+                self._update_ui()
+                self.status_text.set_text("Place metallocenes on empty canvas")
+                return
+            self.molecule.add_metallocene(
+                *point, self.metallocene_kind, metal=self.cp_metal, color=self.active_color,
+            )
             self.molecule.clear_selection()
             self._update_ui()
             return
@@ -3795,6 +4683,8 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self._update_ui()
             return
         if self.tool == "bond":
+            if getattr(self, "click_bond_placement", False):
+                return
             index = self.molecule.nearest_atom(*point)
             if self.bond_start is None:
                 self.bond_start = (
@@ -3908,18 +4798,28 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 hit[0] == "atom" and hit[1] in self.molecule.selected_atoms
                 or hit[0] == "bond" and hit[1] in self.selected_bonds
             ):
-                self.rotation_3d_drag = self.molecule.selected_atoms.copy()
+                selected = self.molecule.selected_atoms.copy()
+                attachments = [
+                    (bond.second, bond.first) if bond.first in selected else (bond.first, bond.second)
+                    for bond in self.molecule.bonds
+                    if (bond.first in selected) != (bond.second in selected)
+                ]
+                self.rotation_3d_drag = Rotation3DDrag(
+                    selected, attachments[0] if len(attachments) == 1 else None
+                )
+                self.rotation_3d_error = None
                 self.drag_state = self.molecule.snapshot()
             else:
                 self.selection_origin = point
                 self.selection_current = point
+                self.selection_points = [point]
             return
         if self.tool == "arrow":
             self.arrow_origin = self._point(x, y)
             self.arrow_preview = self.arrow_origin
             self.canvas.queue_draw()
             return
-        if self.tool == "bracket":
+        if self.tool in ("bracket", "shape"):
             self.shape_origin = self._point(x, y)
             self.shape_preview = self.shape_origin
             self.canvas.queue_draw()
@@ -4081,9 +4981,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
         if annotation is not None:
             self.molecule.select_atoms({annotation[0]}, annotation[0])
             self.drag_annotation = annotation
-            self.drag_annotation_position = self.molecule.atom_annotation_position(
-                *annotation
-            )
+            self.drag_annotation_pair = None
+            if annotation[1] == "lone_pairs":
+                bounds = lone_pair_label_bounds(self.molecule, annotation[0])
+                self.drag_annotation_pair = (
+                    self.molecule.nearest_lone_pair(annotation[0], *point), bounds[-2:])
+            self.drag_annotation_position = annotation_point(self.molecule, *annotation, point)
             self.drag_state = self.molecule.snapshot()
             self._update_ui()
             return
@@ -4133,22 +5036,47 @@ class MoleculeWindow(Adw.ApplicationWindow):
         elif self.selection_mode in ("rectangle", "freeform"):
             self.drag_origin = None
             self.drag_state = None
+            # Ctrl/Shift box or lasso adds to the existing selection.
+            self.selection_extend = bool(_gesture.get_current_event_state() & (
+                Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.CONTROL_MASK
+            ))
             self.selection_origin = point
             self.selection_current = point
             self.selection_points = [point]
 
     def _drag_update(self, _gesture, offset_x: float, offset_y: float) -> None:
-        if self.rotation_3d_drag is not None and self.drag_state is not None:
-            if _gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK:
-                if abs(offset_x) >= abs(offset_y):
-                    offset_y = 0
+        if (lone_pair := getattr(self, "lone_pair_drag", None)) is not None:
+            MoleculeWindow._rotate_new_lone_pair(self, lone_pair, offset_x, offset_y)
+            return
+        if (rotation := self.rotation_3d_drag) is not None and self.drag_state is not None:
+            dx, dy = offset_x - rotation.offset[0], offset_y - rotation.offset[1]
+            rotation.offset = (offset_x, offset_y)
+            shift = _gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK
+            if not shift:
+                rotation.horizontal = None
+            self.rotation_3d_error = None
+            if shift and (dx or dy) and rotation.horizontal is None:
+                rotation.horizontal = abs(dx) >= abs(dy)
+            if rotation.horizontal is not None:
+                if rotation.horizontal:
+                    dy = 0
                 else:
-                    offset_x = 0
-            self.molecule.transform_atoms_3d(
-                self.drag_state[0], self.rotation_3d_drag,
-                math.radians(offset_y), math.radians(offset_x),
-            )
-            self.canvas.queue_draw()
+                    dx = 0
+            angle_x = math.radians(dy * ROTATION_DEGREES_PER_PIXEL)
+            angle_y = math.radians(dx * ROTATION_DEGREES_PER_PIXEL)
+            if shift and rotation.attachment is not None:
+                try:
+                    self.molecule.rotate_atoms_about_bond(
+                        rotation.atoms, *rotation.attachment, angle_y or angle_x
+                    )
+                except ValueError as error:
+                    self.rotation_3d_error = str(error)
+                    self.status_text.set_text(self.rotation_3d_error)
+                    return
+            else:
+                self.molecule.tumble_atoms(rotation.atoms, angle_x, angle_y)
+            if dx or dy:
+                self.canvas.queue_draw()
             return
         if self.rotation_drag is not None and self.drag_state is not None:
             selected, pivot, start, reference, candidates = self.rotation_drag
@@ -4221,10 +5149,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self.canvas.queue_draw()
             return
         if self.shape_origin is not None:
-            self.shape_preview = (
-                self.shape_origin[0] + offset_x / self.zoom,
-                self.shape_origin[1] + offset_y / self.zoom,
-            )
+            self.shape_preview = self._shape_drag_end_point(_gesture, offset_x, offset_y)
             self.canvas.queue_draw()
             return
         if self.pen_points:
@@ -4246,7 +5171,9 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 self.selection_origin[1] + offset_y / self.zoom,
             )
             self.selection_current = point
-            if self.tool != "rotate-3d" and self.selection_mode == "freeform":
+            selection_mode = (getattr(self, "rotation_selection_mode", "rectangle")
+                              if self.tool == "rotate-3d" else self.selection_mode)
+            if selection_mode == "freeform":
                 if math.hypot(
                     point[0] - self.selection_points[-1][0],
                     point[1] - self.selection_points[-1][1],
@@ -4259,13 +5186,18 @@ class MoleculeWindow(Adw.ApplicationWindow):
             and self.drag_annotation_position is not None
         ):
             index, kind = self.drag_annotation
-            self.molecule.set_atom_annotation_position(
-                index,
-                kind,
-                self.drag_annotation_position[0] + offset_x / self.zoom,
-                self.drag_annotation_position[1] + offset_y / self.zoom,
-                commit=False,
-            )
+            x = self.drag_annotation_position[0] + offset_x / self.zoom
+            y = self.drag_annotation_position[1] + offset_y / self.zoom
+            if (dragged_pair := getattr(self, "drag_annotation_pair", None)) is not None:
+                pair, (anchor_x, anchor_y) = dragged_pair
+                atom = self.molecule.atoms[index]
+                dx, dy = x - atom.x, y - atom.y
+                # Keep the dots tangential to the element letter while dragging.
+                direction = math.degrees(math.atan2(dy - anchor_y, dx - anchor_x))
+                self.molecule.set_lone_pair_offset(
+                    index, pair, (dx, dy, direction), commit=False)
+            else:
+                self.molecule.set_atom_annotation_position(index, kind, x, y, commit=False)
             self.canvas.queue_draw()
             return
         if (
@@ -4282,14 +5214,19 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 local_dy = (
                     -offset_x * math.sin(angle) + offset_y * math.cos(angle)
                 ) / self.zoom
-                if self.molecule.orbitals[self.drag_orbital].kind == "s":
+                # The handle sits on the drawn outline, so convert its motion into a
+                # box-size change that keeps the opposite corner of the outline fixed.
+                kind = self.molecule.orbitals[self.drag_orbital].kind
+                fx, fy = ORBITAL_EXTENT_FRACTIONS.get(kind, (1.0, 1.0))
+                if kind in SQUARE_ORBITAL_KINDS:
+                    width = height = min(width, height)
                     size_change = (local_dx + local_dy) / 2
-                    new_width = new_height = max(16.0, width + size_change)
+                    new_width = new_height = max(16.0, width + size_change / fx)
                 else:
-                    new_width = max(16.0, width + local_dx)
-                    new_height = max(16.0, height + local_dy)
-                shift_x = (new_width - width) / 2
-                shift_y = (new_height - height) / 2
+                    new_width = max(16.0, width + local_dx / fx)
+                    new_height = max(16.0, height + local_dy / fy)
+                shift_x = (new_width - width) * fx / 2
+                shift_y = (new_height - height) * fy / 2
                 x += shift_x * math.cos(angle) - shift_y * math.sin(angle)
                 y += shift_x * math.sin(angle) + shift_y * math.cos(angle)
                 width, height = new_width, new_height
@@ -4361,7 +5298,36 @@ class MoleculeWindow(Adw.ApplicationWindow):
             anchor.y + target_y * scale - start_y,
         )
 
+    def _rotate_new_lone_pair(
+        self, drag: tuple[int, int, tuple[float, float], list[int]], offset_x: float, offset_y: float,
+    ) -> bool:
+        """Swing a just-placed lone pair around its atom toward the pointer."""
+        index, pair, origin, hydrogens = drag
+        if (index >= len(self.molecule.atoms)
+                or pair >= self.molecule.atoms[index].lone_pairs
+                or math.hypot(offset_x, offset_y) < 3):
+            return False
+        atom = self.molecule.atoms[index]
+        bounds = lone_pair_label_bounds(self.molecule, index, hydrogens)
+        center_x, center_y = atom.x + bounds[-2], atom.y + bounds[-1]
+        x, y = origin[0] + offset_x / self.zoom, origin[1] + offset_y / self.zoom
+        if math.hypot(x - center_x, y - center_y) < 1e-6:
+            return False
+        angle = math.atan2(y - center_y, x - center_x)
+        entry = self.molecule.lone_pair_offset_at(index, angle, bounds)
+        self.molecule.set_lone_pair_offset(index, pair, entry, commit=False)
+        self.canvas.queue_draw()
+        return True
+
     def _drag_end(self, _gesture, _offset_x: float, _offset_y: float) -> None:
+        if (lone_pair := getattr(self, "lone_pair_drag", None)) is not None:
+            self.lone_pair_drag = None
+            if MoleculeWindow._rotate_new_lone_pair(self, lone_pair, _offset_x, _offset_y):
+                # The click and the rotation form a single undo step.
+                self.molecule.amend_commit()
+                self._update_ui()
+                self.status_text.set_text("Placed lone pair")
+            return
         if self.rotation_3d_drag is not None:
             self._drag_update(_gesture, _offset_x, _offset_y)
             if self.drag_state is not None:
@@ -4369,16 +5335,29 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self.rotation_3d_drag = None
             self.drag_state = None
             self._update_ui()
+            if self.rotation_3d_error is not None:
+                self.status_text.set_text(self.rotation_3d_error)
             return
         if self.tool == "rotate-3d" and self.selection_origin is not None:
-            if math.hypot(_offset_x, _offset_y) >= 4:
-                x1, y1 = self.selection_origin
-                x2, y2 = x1 + _offset_x / self.zoom, y1 + _offset_y / self.zoom
-                atoms = {
-                    index for index, atom in enumerate(self.molecule.atoms)
-                    if min(x1, x2) <= atom.x <= max(x1, x2)
-                    and min(y1, y2) <= atom.y <= max(y1, y2)
-                }
+            mode = getattr(self, "rotation_selection_mode", "rectangle")
+            x1, y1 = self.selection_origin
+            x2, y2 = x1 + _offset_x / self.zoom, y1 + _offset_y / self.zoom
+            if math.hypot(_offset_x, _offset_y) >= 4 or (
+                mode == "freeform" and len(self.selection_points) >= 3
+            ):
+                if mode == "freeform":
+                    self.selection_points.append((x2, y2))
+                    atoms = {
+                        index for index, atom in enumerate(self.molecule.atoms)
+                        if len(self.selection_points) >= 3
+                        and point_in_polygon(atom.x, atom.y, self.selection_points)
+                    }
+                else:
+                    atoms = {
+                        index for index, atom in enumerate(self.molecule.atoms)
+                        if min(x1, x2) <= atom.x <= max(x1, x2)
+                        and min(y1, y2) <= atom.y <= max(y1, y2)
+                    }
                 self.molecule.select_atoms(atoms)
                 self.selected_bonds = {
                     index for index, bond in enumerate(self.molecule.bonds)
@@ -4391,6 +5370,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 set_selected_objects(self, set())
             self.selection_origin = None
             self.selection_current = None
+            self.selection_points = []
             self._update_ui()
             return
         if self.rotation_drag is not None:
@@ -4418,14 +5398,17 @@ class MoleculeWindow(Adw.ApplicationWindow):
                                                     min(origin[1], end[1]), width))
             return
         if self.shape_origin is not None:
-            endpoint = (
-                self.shape_origin[0] + _offset_x / self.zoom,
-                self.shape_origin[1] + _offset_y / self.zoom,
-            )
-            self.molecule.add_bracket(
-                *self.shape_origin, *endpoint, self.active_color,
-                getattr(self, "bracket_kind", "square-pair"),
-            )
+            endpoint = self._shape_drag_end_point(_gesture, _offset_x, _offset_y)
+            if self.tool == "shape":
+                self.molecule.add_shape(
+                    *self.shape_origin, *endpoint, self.active_color,
+                    getattr(self, "shape_kind", "rectangle"), **self._shape_style(),
+                )
+            else:
+                self.molecule.add_bracket(
+                    *self.shape_origin, *endpoint, self.active_color,
+                    getattr(self, "bracket_kind", "square-pair"),
+                )
             self.shape_origin = None
             self.shape_preview = None
             self._update_ui()
@@ -4462,10 +5445,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 self.bond_drag_origin[0] + _offset_x / self.zoom,
                 self.bond_drag_origin[1] + _offset_y / self.zoom,
             )
-            if math.hypot(
+            distance = math.hypot(
                 endpoint[0] - self.bond_drag_origin[0],
                 endpoint[1] - self.bond_drag_origin[1],
-            ) >= 4:
+            )
+            click_mode = getattr(self, "click_bond_placement", False)
+            if (math.hypot(_offset_x, _offset_y) if click_mode else distance) >= 4:
                 drew_bond = False
                 first = self.molecule.nearest_atom(*self.bond_drag_origin)
                 second = self.molecule.nearest_atom(*endpoint)
@@ -4494,6 +5479,18 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 if drew_bond:
                     self.bond_start = None
                     self.molecule.clear_selection()
+            elif click_mode:
+                try:
+                    self.molecule.add_click_bond(
+                        *self.bond_drag_origin, self.bond_order, self.active_color,
+                        self.bond_stereo, self.bond_partial,
+                    )
+                except ValueError as error:
+                    self.bond_drag_origin = None
+                    self.bond_drag_preview = None
+                    self._update_ui()
+                    self.status_text.set_text(str(error))
+                    return
             self.bond_drag_origin = None
             self.bond_drag_preview = None
             self._update_ui()
@@ -4510,7 +5507,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
             has_selection_gesture = distance >= 4 or (
                 self.selection_mode == "freeform" and len(self.selection_points) >= 3
             )
+            extend = getattr(self, "selection_extend", False)
+            self.selection_extend = False
             if has_selection_gesture:
+                previous_atoms = self.molecule.selected_atoms.copy() if extend else set()
+                previous_bonds = self.selected_bonds.copy() if extend else set()
+                previous_objects = self.selected_objects.copy() if extend else set()
                 self.selection_current = end
                 if self.selection_mode == "freeform" and (
                     not self.selection_points
@@ -4588,13 +5590,28 @@ class MoleculeWindow(Adw.ApplicationWindow):
                         continue
                     for kind, present in (
                         ("charge", atom.formal_charge),
-                        ("lone_pairs", atom.lone_pairs),
                         ("radical_electrons", atom.radical_electrons),
                     ):
                         if present and midpoint_inside(
                             *self.molecule.atom_annotation_position(index, kind)
                         ):
                             objects.add((kind, index))
+                    if atom.lone_pairs and any(
+                        midpoint_inside(x, y)
+                        for x, y, _ in self.molecule.lone_pair_positions(index)
+                    ):
+                        objects.add(("lone_pairs", index))
+                if extend:
+                    selected |= previous_atoms
+                    self.molecule.select_atoms(selected)
+                    self.selected_bonds |= previous_bonds | {
+                        bond_index for bond_index, bond in enumerate(self.molecule.bonds)
+                        if bond.first in selected and bond.second in selected
+                    }
+                    self.selected_bond = (
+                        min(self.selected_bonds) if len(self.selected_bonds) == 1 else None
+                    )
+                    objects |= previous_objects
                 set_selected_objects(self, objects)
             self.selection_origin = None
             self.selection_current = None
@@ -4614,6 +5631,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.drag_objects = set()
         self.drag_annotation = None
         self.drag_annotation_position = None
+        self.drag_annotation_pair = None
         self.drag_orbital = None
         self.drag_orbital_mode = None
         self.drag_orbital_geometry = None
@@ -4864,6 +5882,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
         if self.rotation_3d_drag is not None and self.drag_state is not None:
             self.molecule._restore(self.drag_state)
         self.rotation_3d_drag = None
+        self.rotation_3d_error = None
         self.drag_state = None
         self.selection_origin = None
         self.selection_current = None
@@ -4881,7 +5900,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
         if tool.startswith("ring:"):
             self.ring_template = tool[5:]
             tool = "ring"
+        previous_tool = self.tool
         self.tool = tool
+        if tool == "select" and previous_tool != "select":
+            self._select_last_drawn()
         if tool == "rotate-3d":
             self.selection_origin = None
             self.selection_current = None
@@ -4908,6 +5930,39 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self._update_ui()
         if tool == "text" and len(self.molecule.selected_atoms) == 1:
             self._show_atom_label_editor(self.molecule.selected)
+
+    def _select_all(self) -> None:
+        """Select every atom, bond and annotation, switching to the Select tool."""
+        buttons = getattr(self, "tool_buttons", None)
+        if self.tool != "select" and buttons is not None:
+            buttons["select"].set_active(True)
+        molecule = self.molecule
+        objects = {(kind, index)
+                   for kind, items in (("text", molecule.texts), ("arrow", molecule.arrows),
+                                       ("orbital", molecule.orbitals),
+                                       ("bracket", molecule.brackets),
+                                       ("stroke", molecule.strokes))
+                   for index in range(len(items))}
+        molecule.select_atoms(set(range(len(molecule.atoms))))
+        self.selected_bonds = set(range(len(molecule.bonds)))
+        self.selected_bond = None
+        set_selected_objects(self, objects)
+        self._update_ui()
+        count = len(molecule.atoms) + len(molecule.bonds) + len(objects)
+        self.status_text.set_text(f"Selected all ({count} items)" if count
+                                  else "The sketchpad is empty")
+
+    def _select_last_drawn(self) -> bool:
+        """Select the atoms, bonds or annotations created by the most recent drawing edit."""
+        last = self.molecule.last_drawn_selection()
+        if last is None:
+            return False
+        atoms, bonds, objects = last
+        self.molecule.select_atoms(atoms)
+        self.selected_bonds = bonds
+        self.selected_bond = next(iter(bonds)) if len(bonds) == 1 else None
+        set_selected_objects(self, objects)
+        return True
 
     def _apply_element(self, symbol: str, selected: int | None) -> None:
         self.element = symbol
@@ -5264,6 +6319,37 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.standard_bond_placement = not button.get_active()
         self._update_bond_tool_preview()
 
+    def _set_click_bond_placement(self, button: Gtk.CheckButton) -> None:
+        if self._restoring_session:
+            return
+        self.click_bond_placement = button.get_active()
+        self.bond_start = None
+        self.bond_drag_origin = None
+        self.bond_drag_preview = None
+        self._update_ui()
+
+    def _toggle_atom_selection(self, index: int) -> None:
+        """Ctrl/Shift-click: add an atom (with bonds to selected atoms) or remove it."""
+        selection = self.molecule.selected_atoms.copy()
+        bonds = self.molecule.bonds
+        if index in selection:
+            selection.remove(index)
+            self.selected_bonds = {
+                bond_index for bond_index in self.selected_bonds
+                if index not in (bonds[bond_index].first, bonds[bond_index].second)
+            }
+        else:
+            selection.add(index)
+            self.selected_bonds |= {
+                bond_index for bond_index, bond in enumerate(bonds)
+                if index in (bond.first, bond.second)
+                and bond.first in selection and bond.second in selection
+            }
+        self.selected_bond = (
+            min(self.selected_bonds) if len(self.selected_bonds) == 1 else None
+        )
+        self.molecule.select_atoms(selection, index if index in selection else None)
+
     def _select_bond(self, index: int, extend: bool = False) -> None:
         self.selected_orbital = None
         if extend and index in self.selected_bonds:
@@ -5290,7 +6376,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
         try:
             self.bond_buttons[bond.order + 0.5 * bond.partial].set_active(True)
             self.bond_stereo_dropdown.set_selected(
-                {"plain": 0, "wedge": 1, "hashed": 2, "wavy": 3}[bond.stereo]
+                {"plain": 0, "wedge": 1, "hashed": 2, "wavy": 3}.get(bond.stereo, 0)
             )
         finally:
             self._updating_bond_controls = False
@@ -5441,6 +6527,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
         index = next(iter(self.molecule.selected_atoms))
         chirality_index = self.chirality_dropdown.get_selected()
         chirality = {0: None, 1: "R", 2: "S"}.get(chirality_index)
+        added_pairs = self.lone_pairs_spin.get_value_as_int() > self.molecule.atoms[index].lone_pairs
+        previous_radicals = self.molecule.atoms[index].radical_electrons
+        previous_charge = self.molecule.atoms[index].formal_charge
+        added_radicals = self.radical_spin.get_value_as_int() > previous_radicals
         self.molecule.set_atom_properties(
             index,
             self.charge_spin.get_value_as_int(),
@@ -5448,9 +6538,42 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self.radical_spin.get_value_as_int(),
             chirality,
         )
+        if added_pairs:
+            # Pin new pairs into open space using the exact drawn label size.
+            self.molecule.fix_lone_pair_offsets(
+                index, lone_pair_label_bounds(self.molecule, index, implicit_hydrogen_counts(self.molecule)))
+            self.molecule.amend_commit()
+        if added_radicals:
+            MoleculeWindow._place_new_radical(self, index, previous_radicals)
+        if self.molecule.atoms[index].formal_charge not in (0, previous_charge):
+            MoleculeWindow._place_new_charge(self, index, previous_charge)
         self._update_ui()
 
-    def _insert_input_structure(self, structure: Molecule) -> None:
+    def _place_new_radical(self, index: int, previous: int) -> None:
+        """Pin added radical electrons with the lone-pair rules, using the drawn label size.
+
+        A new radical goes into the most open space; extra electrons keep its direction.
+        """
+        self.molecule.pin_radical(
+            index, lone_pair_label_bounds(self.molecule, index, extra_pairs=0),
+            keep_direction=previous > 0)
+        self.molecule.amend_commit()
+
+    def _place_new_charge(self, index: int, previous: int) -> None:
+        """Pin a changed charge in open space near its atom, using the drawn label size.
+
+        A new charge goes into the clearest spot; a changed one keeps its direction.
+        """
+        self.molecule.pin_charge(
+            index, lone_pair_label_bounds(self.molecule, index, extra_pairs=0),
+            keep_direction=previous != 0)
+        self.molecule.amend_commit()
+
+    OFFSCREEN_NOTE = ("placed outside the visible area; zoom out or scroll right"
+                      " to see it")
+
+    def _insert_input_structure(self, structure: Molecule) -> bool:
+        """Add a structure in free visible space; return False if it went off-screen."""
         width, height = self.canvas.get_width(), self.canvas.get_height()
         left, top = self._point(0, 0)
         right, bottom = self._point(width, height)
@@ -5480,18 +6603,76 @@ class MoleculeWindow(Adw.ApplicationWindow):
             ),
             None,
         )
-        if center is None:
-            raise ChemistryInputError(
-                "Not enough visible space for this molecule; zoom out or make room."
-            )
+        visible = center is not None
+        if not visible:
+            molecule = self.molecule
+            xs = [atom.x for atom in molecule.atoms]
+            xs += [text.x for text in molecule.texts] + [orbital.x for orbital in molecule.orbitals]
+            xs += [x for item in (*molecule.arrows, *molecule.brackets) for x in (item.x1, item.x2)]
+            xs += [x for stroke in molecule.strokes for x, _ in stroke.points]
+            rightmost = max(xs, default=right)
+            center = (max(rightmost, right) + 60 + half_width, (top + bottom) / 2)
+        base = len(self.molecule.atoms)
         self.molecule.append_structure(structure, *center)
         self.bond_start = None
-        self.selected_bond = None
-        self.selected_bonds.clear()
-        self.selected_arrow = None
-        self.selected_orbital = None
         self.ring_preview = None
+        MoleculeWindow._select_pasted(self, set(range(base, len(self.molecule.atoms))), set())
+        return visible
+
+    def _select_pasted(self, atoms: set[int], objects: set[tuple[str, int]]) -> None:
+        """Select newly pasted items with the Select tool so they can be moved at once."""
+        buttons = getattr(self, "tool_buttons", None)
+        if getattr(self, "tool", "select") != "select" and buttons is not None:
+            buttons["select"].set_active(True)
+        self.molecule.select_atoms(atoms)
+        self.selected_bonds = {index for index, bond in enumerate(self.molecule.bonds)
+                               if bond.first in atoms and bond.second in atoms}
+        self.selected_bond = None
+        set_selected_objects(self, objects)
         self._update_ui()
+
+    def _show_help(self, *_args) -> None:
+        window = getattr(self, "help_window", None)
+        if window is not None:
+            window.present()
+            return
+        window = Adw.Window(transient_for=self, title="JDRaw Help")
+        window.set_default_size(720, 640)
+        window.set_hide_on_close(True)
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        layout.append(Adw.HeaderBar())
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        content.add_css_class("help-content")
+        for margin in ("top", "bottom", "start", "end"):
+            getattr(content, f"set_margin_{margin}")(24)
+        for title, entries in HELP_SECTIONS:
+            heading = Gtk.Label(xalign=0)
+            heading.set_markup(f"<span size='large' weight='bold'>{GLib.markup_escape_text(title)}</span>")
+            heading.add_css_class("help-heading")
+            heading.set_margin_top(10)
+            content.append(heading)
+            grid = Gtk.Grid(column_spacing=18, row_spacing=10)
+            grid.set_margin_start(12)
+            for row, (topic, description) in enumerate(entries):
+                name = Gtk.Label(xalign=0, yalign=0, wrap=True)
+                name.set_markup(f"<b>{GLib.markup_escape_text(topic)}</b>")
+                name.set_size_request(150, -1)
+                name.set_max_width_chars(18)
+                name.add_css_class("help-topic")
+                text = Gtk.Label(label=description, xalign=0, yalign=0, wrap=True)
+                text.set_hexpand(True)
+                text.set_max_width_chars(70)
+                text.add_css_class("help-text")
+                grid.attach(name, 0, row, 1, 1)
+                grid.attach(text, 1, row, 1, 1)
+            content.append(grid)
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(content)
+        layout.append(scroller)
+        window.set_content(layout)
+        self.help_window = window
+        window.present()
 
     def _show_molecule_input(self, *_args) -> None:
         dialog = Adw.Window(transient_for=self, modal=True, title="Molecule input")
@@ -5531,10 +6712,14 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 error_label.set_text(prefix + str(error))
                 return False
             try:
-                self._insert_input_structure(future.result())
+                visible = self._insert_input_structure(future.result())
             except ChemistryInputError as error:
                 error_label.set_text(str(error))
                 return False
+            if not visible:
+                self.status_text.set_text(
+                    f"The sketchpad is full, so the molecule was {self.OFFSCREEN_NOTE}"
+                )
             dialog.close()
             return False
 
@@ -5617,10 +6802,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 self.status_text.set_text("Enter an element or abbreviation")
                 return
             is_element = label in ELEMENT_SYMBOLS
-            is_group = label in FUNCTIONAL_GROUPS
+            is_group = group_definition(label) is not None or label in FUNCTIONAL_GROUPS
             if is_element and is_group:
                 element_choice.set_label(f"Element {label}")
-                group_choice.set_label(f"Group: {FUNCTIONAL_GROUPS[label][0]}")
+                group_choice.set_label(f"Group: {group_description(label)}")
                 choices.set_visible(True)
                 self.status_text.set_text(f"Choose the meaning of {label}")
             else:
@@ -5840,26 +7025,91 @@ class MoleculeWindow(Adw.ApplicationWindow):
             }
         self._update_ui()
 
-    def _clean_up(self, *_args) -> None:
+    def _clean_up(self, mode: str = "flat", then: Callable[[bool], None] | None = None) -> None:
+        """Clean up the selection (or drawing); ``then(succeeded)`` runs after a 3D cleanup."""
         selected = self.molecule.selected_atoms.copy()
         for bond_index in self.selected_bonds:
             if 0 <= bond_index < len(self.molecule.bonds):
                 bond = self.molecule.bonds[bond_index]
                 selected.update((bond.first, bond.second))
-        subset = (
-            selected
-            if len(selected) >= 2 and len(selected) < len(self.molecule.atoms)
-            else None
-        )
-        changed = self.molecule.standardize_geometry(atoms=subset)
-        self._update_ui()
-        if not changed:
-            message = "Add at least one bond before cleaning up"
-        elif subset is not None:
-            message = "Selected atoms cleaned up"
+        subset = selected if selected and len(selected) < len(self.molecule.atoms) else None
+        original = self.molecule
+        before = original.snapshot()
+        source = Molecule()
+        source._restore(before)
+
+        def finish(candidate: Molecule, warnings: list[str]) -> bool:
+            if self.molecule is not original or original.snapshot() != before:
+                self.status_text.set_text("Cleanup cancelled because the drawing changed.")
+                return False
+            try:
+                preserve_cleanup_stereochemistry(source, candidate)
+            except ChemistryExportError as error:
+                self.status_text.set_text(str(error))
+                return False
+            if candidate.snapshot() == before:
+                self.status_text.set_text("No bonded atoms needed cleanup.")
+                return False
+            original._restore(candidate.snapshot())
+            original.commit(before)
+            self._update_ui()
+            message = "Selected atoms cleaned up" if subset is not None else "Cleanup complete"
+            if warnings:
+                message += " · " + " ".join(warnings)
+            self.status_text.set_text(message)
+            return True
+
+        if mode == "3d":
+            def completed(future) -> bool:
+                error = future.exception()
+                if error is not None:
+                    prefix = "" if isinstance(error, ChemistryExportError) else "3D cleanup failed: "
+                    self.status_text.set_text(prefix + str(error))
+                    if then is not None:
+                        then(False)
+                    return False
+                positions, warnings = future.result()
+                candidate = Molecule()
+                candidate._restore(before)
+                for index, (x, y, z) in positions.items():
+                    candidate.atoms[index].x = x
+                    candidate.atoms[index].y = y
+                    candidate.atoms[index].z = z
+                if then is not None:
+                    then(finish(candidate, warnings) or self.molecule.snapshot() == candidate.snapshot())
+                elif finish(candidate, warnings):
+                    self._start_3d_rotation_after_cleanup(set(positions))
+                return False
+
+            self.status_text.set_text("Generating 3D conformer…")
+            future = self.input_executor.submit(cleanup_3d_coordinates, source, subset)
+            future.add_done_callback(lambda result: GLib.idle_add(completed, result))
+        elif mode in {"flat", "chair"}:
+            candidate = Molecule()
+            candidate._restore(before)
+            try:
+                candidate.standardize_geometry(atoms=subset, chairs=mode == "chair")
+            except (ValueError, RuntimeError) as error:
+                self.status_text.set_text(f"Cleanup failed: {error}")
+                return
+            warnings = ["Attachment geometry may be distorted."] if subset else []
+            finish(candidate, warnings)
         else:
-            message = "Bond lengths and angles standardized"
-        self.status_text.set_text(message)
+            raise ValueError(f"Unknown cleanup mode: {mode}")
+
+    def _start_3d_rotation_after_cleanup(self, atoms: set[int]) -> None:
+        """Switch to 3D rotate with the cleaned atoms selected so they can be turned at once."""
+        message = self.status_text.get_text()
+        self.tool_buttons["rotate-3d"].set_active(True)
+        self.molecule.select_atoms(atoms)
+        self.selected_bonds = {
+            index for index, bond in enumerate(self.molecule.bonds)
+            if bond.first in atoms and bond.second in atoms
+        }
+        self.selected_bond = None
+        set_selected_objects(self, set())
+        self._update_ui()
+        self.status_text.set_text(f"{message} · 3D rotate active: drag the selection to turn it")
 
     def _new_molecule(self, *_args) -> None:
         self._confirm_replacement(self._reset_molecule)
@@ -5889,6 +7139,9 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self.text_format["underline"], self.text_format["align"],
             self.selected_bond, sorted(self.selected_bonds), sorted(self.selected_objects),
             self.selected_arrow, self.selected_orbital, self.bond_start, self.pan_x, self.pan_y,
+            self.rotation_selection_mode, self.click_bond_placement,
+            self.shape_kind, self.shape_dashed, self.shape_shadow, self.shape_filled,
+            self.metallocene_kind,
         )
         return Session.capture(self.molecule, settings)
 
@@ -5903,7 +7156,8 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.drag_atom_positions = {}
         self.drag_objects = set()
         self.rotation_drag_angle = 0.0
-        self.drag_annotation = self.drag_annotation_position = None
+        self.drag_annotation = self.drag_annotation_position = self.drag_annotation_pair = None
+        self.lone_pair_drag = None
         self.drag_orbital = self.drag_orbital_mode = self.drag_orbital_geometry = self.drag_orbital_pointer = None
         self.bond_drag_origin = self.bond_drag_preview = None
         self.selection_origin = self.selection_current = None
@@ -5930,7 +7184,9 @@ class MoleculeWindow(Adw.ApplicationWindow):
             "standard_bond_placement", "ring_template", "cp_metal", "arrow_type", "bracket_kind",
             "arrow_curvature", "orbital_kind", "orbital_appearance", "orbital_phase_style",
             "active_color", "custom_cmyk", "custom_color", "selection_mode", "zoom", "pan_x", "pan_y",
-            "selected_bond", "bond_start",
+            "rotation_selection_mode",
+            "click_bond_placement", "shape_kind", "shape_dashed", "shape_shadow", "shape_filled",
+            "metallocene_kind", "selected_bond", "bond_start",
         ):
             setattr(self, name, getattr(settings, name))
         self.selected_bonds = set(settings.selected_bonds)
@@ -5952,6 +7208,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 [key for key, _ in BOND_STEREO_CHOICES].index(settings.bond_stereo)
             )
             self.standard_bond_button.set_active(not settings.standard_bond_placement)
+            self.click_bond_button.set_active(settings.click_bond_placement)
             self.arrow_curvature_scale.set_value(settings.arrow_curvature)
             self.arrow_curvature_scale.set_sensitive(settings.arrow_type == "curved")
             self.color_buttons.get(settings.active_color, self.custom_color_button).set_active(True)
@@ -5961,6 +7218,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
             for key, _label in SELECTION_MODES:
                 mode.set_active(key == settings.selection_mode)
                 mode = mode.get_next_sibling()
+            self.rotation_selection_buttons[settings.rotation_selection_mode].set_active(True)
+            for name, toggle in self.shape_style_buttons.items():
+                toggle.set_active(getattr(settings, f"shape_{name}"))
+            self.metallocene_tool_preview.queue_draw()
             model = self.font_family_dropdown.get_model()
             names = [model.get_string(i) for i in range(model.get_n_items())]
             if settings.font_family not in names:
@@ -5982,6 +7243,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self._updating_bond_controls = False
         self.zoom_label.set_text(f"{round(self.zoom * 100)}%")
         self.bracket_tool_preview.queue_draw()
+        self.shape_tool_preview.queue_draw()
         self._update_ui()
 
     def _confirm_replacement(self, action) -> None:
@@ -6125,6 +7387,39 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.zoom_label.set_text(f"{round(self.zoom * 100)}%")
         self.canvas.queue_draw()
 
+    def _zoom_at(self, zoom: float, x: float, y: float) -> bool:
+        """Zoom so the sketch point under widget position (x, y) stays fixed."""
+        zoom = min(2.0, max(0.5, zoom))
+        if math.isclose(zoom, self.zoom):
+            return False
+        width, height = self.canvas.get_width(), self.canvas.get_height()
+        anchor_x, anchor_y = self._point(x, y)
+        self.pan_x = max(-10_000_000, min(10_000_000,
+                                          x - width / 2 - (anchor_x - width / 2) * zoom))
+        self.pan_y = max(-10_000_000, min(10_000_000,
+                                          y - height / 2 - (anchor_y - height / 2) * zoom))
+        self.zoom = zoom
+        self.zoom_label.set_text(f"{round(self.zoom * 100)}%")
+        self.canvas.queue_draw()
+        return True
+
+    def _canvas_scroll(self, controller, _dx: float, dy: float) -> bool:
+        if (not dy or self.canvas_primary_drag.is_active()
+                or getattr(self, "_pan_origin", None) is not None):
+            return False
+        width, height = self.canvas.get_width(), self.canvas.get_height()
+        if self.last_canvas_point is None:
+            pointer = (width / 2, height / 2)
+        else:
+            pointer = (
+                (self.last_canvas_point[0] - width / 2) * self.zoom + self.pan_x + width / 2,
+                (self.last_canvas_point[1] - height / 2) * self.zoom + self.pan_y + height / 2,
+            )
+        # Wheel notches report |dy| == 1; touchpads report smaller smooth deltas.
+        self._zoom_at(self.zoom * 1.1 ** -dy, *pointer)
+        self.last_canvas_point = self._point(*pointer)
+        return True
+
     def _copy_selection(self, *_args) -> None:
         objects = self.selected_objects.copy()
         if self.selected_orbital is not None:
@@ -6146,7 +7441,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
     def _paste_selection(self, *_args) -> None:
         clipboard = self.get_clipboard()
         if not clipboard.get_formats().contain_mime_type(MIME_TYPE):
-            self.status_text.set_text("The clipboard does not contain a JDRaw selection.")
+            self._paste_structure_text(clipboard)
             return
         chunks: list[bytes] = []
         size = 0
@@ -6165,13 +7460,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 raw = b"".join(chunks)
                 selection = decode(raw)
                 count = self._clipboard_paste_count if raw == self._clipboard_paste_data else 0
-                _, objects = paste_selection(self.molecule, selection, 24 * (count + 1))
+                atoms, objects = paste_selection(self.molecule, selection, 24 * (count + 1))
                 self._clipboard_paste_data = raw
                 self._clipboard_paste_count = count + 1
-                self.selected_bond = None
-                self.selected_bonds.clear()
-                set_selected_objects(self, objects)
-                self._update_ui()
+                MoleculeWindow._select_pasted(self, atoms, objects)
                 self.status_text.set_text("Selection pasted")
             except (GLib.Error, ValueError) as error:
                 self.status_text.set_text(f"Cannot paste: {error}")
@@ -6190,6 +7482,82 @@ class MoleculeWindow(Adw.ApplicationWindow):
 
         clipboard.read_async([MIME_TYPE], GLib.PRIORITY_DEFAULT, None, read_clipboard, None)
 
+    def _paste_structure_text(self, clipboard) -> None:
+        """Paste clipboard text as a SMILES or InChI structure."""
+        formats = clipboard.get_formats()
+        if not (formats.contain_gtype(GObject.TYPE_STRING)
+                or formats.contain_mime_type("text/plain")
+                or formats.contain_mime_type("text/plain;charset=utf-8")):
+            self.status_text.set_text(
+                "Cannot paste: the clipboard has no JDRaw selection, SMILES, or InChI."
+            )
+            return
+        molecule = self.molecule
+
+        def converted(future) -> bool:
+            if self.molecule is not molecule:
+                return False
+            error = future.exception()
+            try:
+                if error is not None:
+                    raise error
+                visible = self._insert_input_structure(future.result())
+            except Exception as failure:  # noqa: BLE001 - any conversion failure is reported
+                self.status_text.set_text(f"Cannot paste: {failure}")
+                return False
+            note = "" if visible else f" — the sketchpad is full, so it was {self.OFFSCREEN_NOTE}"
+            self.status_text.set_text(f"Pasted {kind} structure{note}")
+            return False
+
+        kind = "SMILES"
+
+        def read_text(source, result, _user_data) -> None:
+            nonlocal kind
+            try:
+                text = source.read_text_finish(result)
+            except GLib.Error as error:
+                self.status_text.set_text(f"Cannot paste: {error.message}")
+                return
+            if not text or not text.strip():
+                self.status_text.set_text("Cannot paste: the clipboard text is empty.")
+                return
+            kind = "InChI" if text.strip().startswith("InChI=") else "SMILES"
+            self.status_text.set_text(f"Reading {kind} from the clipboard…")
+            future = self.input_executor.submit(molecule_from_clipboard_text, text)
+            future.add_done_callback(lambda done: GLib.idle_add(converted, done))
+
+        clipboard.read_text_async(None, read_text, None)
+
+    def _apply_hovered_bond_key(self, key: str) -> bool:
+        style = HOVER_BOND_KEYS.get(key)
+        if style is None or getattr(self, "atom_label_buffer", ""):
+            return False
+        point = self.last_canvas_point
+        # The ends of a bond belong to its atoms, where letters keep changing the element.
+        if key.isalpha() and self.molecule.nearest_atom(*point, radius=HOVER_BOND_ATOM_RADIUS) is not None:
+            return False
+        index = self.molecule.nearest_bond(*point, radius=HOVER_BOND_RADIUS)
+        if index is None or self.molecule.bonds[index].stereo == "haptic":
+            return False
+        bond = self.molecule.bonds[index]
+        order, stereo = style
+        # Pressing w or h again on the same wedge/hash flips which end is narrow.
+        reverse = stereo in ("wedge", "hashed") and bond.stereo == stereo
+        partial = bond.partial and order != 3 and stereo == "plain"
+        if (bond.order, bond.stereo, bond.partial) == (order, stereo, partial) and not reverse:
+            return True
+        self.molecule.set_bond_properties(index, order, stereo, partial, reverse=reverse)
+        self._update_ui()
+        names = {
+            "wedge": "wedge (toward viewer)", "hashed": "hashed (away from viewer)",
+            "wavy": "wavy (unspecified stereochemistry)",
+        }
+        name = names.get(stereo, ("single", "double", "triple")[order - 1])
+        self.status_text.set_text(
+            f"Bond direction reversed: {name}" if reverse else f"Bond changed to {name}"
+        )
+        return True
+
     def _key_pressed(self, _controller, keyval, _keycode, state) -> bool:
         control = state & Gdk.ModifierType.CONTROL_MASK
         shift = state & Gdk.ModifierType.SHIFT_MASK
@@ -6197,6 +7565,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
             focus = self.get_focus()
             if isinstance(focus, (Gtk.Editable, Gtk.TextView)):
                 return False
+        if control and not shift and keyval in (Gdk.KEY_a, Gdk.KEY_A):
+            MoleculeWindow._select_all(self)
+            return True
+        if keyval == Gdk.KEY_F1:
+            self._show_help()
+            return True
         if control and not shift and keyval == Gdk.KEY_c:
             self._copy_selection()
             return True
@@ -6222,6 +7596,12 @@ class MoleculeWindow(Adw.ApplicationWindow):
         if (
             character and not control
             and getattr(self, "last_canvas_point", None) is not None
+            and MoleculeWindow._apply_hovered_bond_key(self, chr(character).lower())
+        ):
+            return True
+        if (
+            character and not control
+            and getattr(self, "last_canvas_point", None) is not None
         ):
             symbol = HOVER_ELEMENT_KEYS.get(chr(character).lower())
             hovered = (
@@ -6232,7 +7612,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 atom = self.molecule.atoms[hovered]
                 if (
                     atom.label_kind == "element" and atom.symbol == symbol
-                    and symbol not in ("C", "H")
+                    and (symbol not in ("C", "H") or symbol == "C" and atom.show_label)
                 ):
                     hydrogens = (
                         explicit_hydrogen_count(atom)
@@ -6308,6 +7688,8 @@ class MoleculeWindow(Adw.ApplicationWindow):
             Gdk.KEY_t: "text",
             Gdk.KEY_g: "arrow",
             Gdk.KEY_j: "bracket",
+            Gdk.KEY_u: "shape",
+            Gdk.KEY_m: "metallocene",
             Gdk.KEY_q: "pen",
             Gdk.KEY_e: "erase",
         }
@@ -6376,6 +7758,10 @@ class MoleculeWindow(Adw.ApplicationWindow):
             f"Select: {dict(SELECTION_MODES)[self.selection_mode]} · "
             "double-click for selection modes"
         )
+        self.tool_buttons["rotate-3d"].set_tooltip_text(
+            f"3D rotate: {dict(SELECTION_MODES)[self.rotation_selection_mode]} · "
+            "double-click for selection modes"
+        )
         self._sync_format_controls()
         self._update_bond_tool_preview()
         self._update_atom_modifier_tool_preview()
@@ -6392,7 +7778,9 @@ class MoleculeWindow(Adw.ApplicationWindow):
         self.status_text.set_text(
             {
                 "bond": (
-                    "Click an endpoint to draw the bond · Esc to cancel"
+                    "Click to add bonds at 120° increments · drag to draw"
+                    if self.click_bond_placement
+                    else "Click an endpoint to draw the bond · Esc to cancel"
                     if self.bond_start is not None
                     else "Click a start and endpoint, or drag to draw a bond"
                 ),
@@ -6416,8 +7804,19 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 "text": "Click an atom to edit its label · drag on empty canvas to draw a text box",
                 "arrow": f"Drag to draw a {dict(ARROW_TYPES)[self.arrow_type].lower()} arrow",
                 "bracket": "Drag to place brackets or symbols · double-click for types",
+                "shape": (
+                    f"Drag to draw a {dict(SHAPE_CHOICES)[self.shape_kind].lower()} · "
+                    "hold Ctrl to constrain · double-click for shapes and styles"
+                ),
                 "pen": "Drag to draw a freeform line",
-                "rotate-3d": "Drag a rectangle around atoms to rotate",
+                "metallocene": (
+                    f"Click empty canvas to place: {dict(METALLOCENE_CHOICES)[self.metallocene_kind]}"
+                    " · change Fe or ring atoms like any atom · double-click for types"
+                ),
+                "rotate-3d": (
+                    "Drag a lasso around atoms to rotate" if self.rotation_selection_mode == "freeform"
+                    else "Drag a rectangle around atoms to rotate"
+                ),
                 "select": {
                     "rectangle": "Drag a rectangle to select · drag atoms to move",
                     "freeform": "Drag a lasso to select · drag atoms to move",
@@ -6493,7 +7892,7 @@ class MoleculeWindow(Adw.ApplicationWindow):
         ):
             orbital = self.molecule.orbitals[self.selected_orbital]
             self.status_text.set_text(
-                f"{orbital.kind.upper()} orbital selected · drag to move, "
+                f"{dict(ORBITAL_KINDS)[orbital.kind].capitalize()} selected · drag to move, "
                 "top handle to rotate, lower-right handle to resize"
             )
         elif self.selected_arrow is not None:
@@ -6517,7 +7916,11 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self.status_text.set_text(
                 "Drag selected atoms or bonds to rotate · Shift constrains direction · Esc to exit"
                 if self.molecule.selected_atoms
-                else "Drag a rectangle around atoms to rotate in 3D · Esc to exit"
+                else (
+                    "Drag a lasso around atoms to rotate in 3D · Esc to exit"
+                    if self.rotation_selection_mode == "freeform"
+                    else "Drag a rectangle around atoms to rotate in 3D · Esc to exit"
+                )
             )
         single_atom_selected = len(self.molecule.selected_atoms) == 1
         self._updating_atom_properties = True
@@ -6641,6 +8044,8 @@ class MoleculeWindow(Adw.ApplicationWindow):
                 if kind in kinds:
                     x, y = self.molecule.atom_annotation_position(index, kind)
                     changes[field] = (x - atom.x, y - atom.y)
+            if "lone_pairs" in kinds:
+                changes["lone_pair_offsets"] = tuple(self.molecule.lone_pair_offsets(index))
             hidden_atoms.add(len(subset.atoms))
             subset.atoms.append(replace(atom, **changes))
         subset._export_hidden_atom_labels = hidden_atoms
@@ -6741,6 +8146,69 @@ class MoleculeWindow(Adw.ApplicationWindow):
         except ChemistryExportError as error:
             self._show_error(str(error))
 
+    def _show_iupac_name(self, *_args) -> None:
+        selection = self._export_selection()
+        dialog = Adw.Window(transient_for=self, modal=True, title="IUPAC Name")
+        dialog.set_default_size(620, 240)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for margin in ("top", "bottom", "start", "end"):
+            getattr(content, f"set_margin_{margin}")(18)
+        status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        spinner = Gtk.Spinner(spinning=True)
+        status.append(spinner)
+        note = Gtk.Label(label="Looking up the IUPAC name on PubChem…", xalign=0, wrap=True)
+        note.set_hexpand(True)
+        status.append(note)
+        content.append(status)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        text_view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
+        text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        scroll.set_child(text_view)
+        content.append(scroll)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons.set_halign(Gtk.Align.END)
+        copy_button = Gtk.Button(label="Copy", sensitive=False)
+        buttons.append(copy_button)
+        close_button = Gtk.Button(label="Close")
+        close_button.connect("clicked", lambda *_: dialog.close())
+        buttons.append(close_button)
+        content.append(buttons)
+        dialog.set_content(content)
+        self.iupac_dialog = dialog
+
+        def finish(future) -> bool:
+            spinner.set_spinning(False)
+            spinner.set_visible(False)
+            try:
+                result = future.result()
+            except IupacNameError as error:
+                note.set_text("No IUPAC name could be generated for this structure.")
+                text_view.get_buffer().set_text(str(error))
+                self.status_text.set_text("No IUPAC name available")
+                return False
+            except Exception as error:  # noqa: BLE001 - report unexpected failures in the dialog
+                note.set_text("No IUPAC name could be generated for this structure.")
+                text_view.get_buffer().set_text(f"Unexpected error: {error}")
+                return False
+            source = f"PubChem CID {result.cid}" if result.cid else "PubChem"
+            note.set_text(
+                f"From {source}; verified with OPSIN to match the drawn structure."
+                if result.verified else
+                f"From {source}. OPSIN could not parse this name back, so it was not "
+                "independently checked."
+            )
+            text_view.get_buffer().set_text(result.name)
+            copy_button.set_sensitive(True)
+            copy_button.connect("clicked", lambda button: self._copy_output(button, result.name))
+            self.status_text.set_text("IUPAC name generated")
+            return False
+
+        source = Molecule()
+        source._restore(self.molecule.snapshot())
+        future = self.input_executor.submit(iupac_name, source, *selection)
+        future.add_done_callback(lambda done: GLib.idle_add(finish, done))
+        dialog.present()
+
     def _export_inchi(self, *_args) -> None:
         try:
             self._show_text_output(
@@ -6751,8 +8219,33 @@ class MoleculeWindow(Adw.ApplicationWindow):
             self._show_error(str(error))
 
     def _export_xyz(self, *_args) -> None:
+        """Export XYZ, running a 3D cleanup first unless the molecule already has one."""
+        atoms, bonds = self._export_selection()
+        chosen = None
+        if atoms or bonds:
+            chosen = set(atoms or ())
+            for index in bonds or ():
+                if 0 <= index < len(self.molecule.bonds):
+                    chosen.update((self.molecule.bonds[index].first,
+                                   self.molecule.bonds[index].second))
+        if has_3d_cleanup(self.molecule, chosen):
+            self._write_xyz(True)
+            return
+
+        def cleaned(succeeded: bool) -> None:
+            if not succeeded:
+                note = self.status_text.get_text()
+                self.status_text.set_text(
+                    f"{note} · XYZ uses a generated conformer instead" if note
+                    else "XYZ uses a generated conformer")
+            self._write_xyz(succeeded)
+
+        self._clean_up("3d", then=cleaned)
+
+    def _write_xyz(self, drawn_3d: bool) -> None:
         try:
-            content = xyz_coordinates(self.molecule, *self._export_selection())
+            content = xyz_coordinates(
+                self.molecule, *self._export_selection(), drawn_3d=drawn_3d)
         except ChemistryExportError as error:
             self._show_error(str(error))
             return
@@ -6826,6 +8319,15 @@ class MoleculeWindow(Adw.ApplicationWindow):
         dialog = Adw.AlertDialog(heading="Operation failed", body=message)
         dialog.add_response("close", "_Close")
         dialog.present(self)
+
+
+def fitted_window_height(needed: int, current: int, monitor_height: int | None) -> int:
+    """Default height that shows ``needed`` pixels, without exceeding the monitor."""
+    height = max(current, needed)
+    if monitor_height:
+        # Leave room for the desktop's panels and the window decorations.
+        height = min(height, max(WINDOW_MIN_HEIGHT, monitor_height - WINDOW_SCREEN_MARGIN))
+    return height
 
 
 class JDRawApp(Adw.Application):

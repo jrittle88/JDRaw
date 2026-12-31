@@ -184,16 +184,10 @@
   color: #17669b;
 }
 
-.sidebar-tip,
 .inspector-hint {
   color: #8794a3;
   font-size: 11px;
   line-height: 1.45;
-}
-
-.shortcut-hint {
-  color: #a0aab6;
-  font-size: 10px;
 }
 
 .selection-mode {
@@ -292,8 +286,10 @@
   font-weight: 650;
 }
 
-.quick-help {
-  color: #748295;
-  font-size: 11px;
-  line-height: 1.9;
+.help-heading {
+  color: #2b5797;
+}
+
+.help-text {
+  font-size: 13px;
 }

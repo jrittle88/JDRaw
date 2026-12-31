@@ -7,6 +7,77 @@ from model import Molecule
 
 
 class BondPlacementTests(unittest.TestCase):
+    def test_click_bonds_form_three_directions_and_are_individually_undoable(self):
+        molecule = Molecule()
+        molecule.default_vertex_dots = True
+        molecule.add_click_bond(100, 100, 2, "red")
+        for expected in ((100, 58), (100 + 21 * 3 ** 0.5, 121),
+                         (100 - 21 * 3 ** 0.5, 121)):
+            endpoint = molecule.atoms[-1]
+            self.assertAlmostEqual(endpoint.x, expected[0])
+            self.assertAlmostEqual(endpoint.y, expected[1])
+            if len(molecule.bonds) < 3:
+                molecule.add_click_bond(100, 100, 2, "red")
+        self.assertTrue(all(bond.order == 2 and bond.color == "red"
+                            for bond in molecule.bonds))
+        self.assertTrue(all(atom.show_vertex and atom.color == "red"
+                            for atom in molecule.atoms))
+        before = molecule.snapshot()
+        with self.assertRaisesRegex(ValueError, "No available"):
+            molecule.add_click_bond(100, 100)
+        self.assertEqual(molecule.snapshot(), before)
+        for count in (2, 1, 0):
+            self.assertTrue(molecule.undo())
+            self.assertEqual(len(molecule.bonds), count)
+        self.assertEqual(len(molecule.atoms), 0)
+        for count in (1, 2, 3):
+            self.assertTrue(molecule.redo())
+            self.assertEqual(len(molecule.bonds), count)
+        self.assertEqual(molecule.snapshot(), before)
+
+    def test_click_at_existing_atom_and_connect_to_existing_endpoint(self):
+        molecule = Molecule()
+        anchor = molecule.add_atom("P", 100, 100)
+        neighbor = molecule.add_atom("C", 150, 100)
+        molecule.add_bond(anchor, neighbor)
+        endpoint = molecule.add_atom("Fe", 75, 100 + 25 * 3 ** 0.5)
+        before = molecule.snapshot()
+        molecule.add_click_bond(100, 100, 1, "blue", "wedge")
+        self.assertEqual(len(molecule.atoms), 3)
+        bond = molecule.bonds[-1]
+        self.assertEqual((bond.first, bond.second, bond.color, bond.stereo),
+                         (anchor, endpoint, "blue", "wedge"))
+        self.assertTrue(molecule.undo())
+        self.assertEqual(molecule.snapshot(), before)
+        self.assertTrue(molecule.redo())
+        molecule.add_click_bond(100, 100, 1, "green", partial=True)
+        self.assertAlmostEqual(molecule.atoms[-1].x, 75)
+        self.assertAlmostEqual(molecule.atoms[-1].y, 100 - 25 * 3 ** 0.5)
+        self.assertTrue(molecule.bonds[-1].partial)
+
+    def test_click_bonds_use_alternate_reference_for_nonideal_geometry(self):
+        molecule = Molecule()
+        anchor = molecule.add_atom("C", 100, 100)
+        for angle in (0, 100, -100):
+            neighbor = molecule.add_atom(
+                "C", 100 + 42 * cos(radians(angle)), 100 + 42 * sin(radians(angle))
+            )
+            molecule.add_bond(anchor, neighbor)
+        molecule.add_click_bond(100, 100)
+        endpoint = molecule.atoms[-1]
+        self.assertAlmostEqual(endpoint.x, 100 + 42 * cos(radians(220)))
+        self.assertAlmostEqual(endpoint.y, 100 + 42 * sin(radians(220)))
+
+    def test_click_bond_rejects_degenerate_existing_bond(self):
+        molecule = Molecule()
+        first = molecule.add_atom("C", 100, 100)
+        second = molecule.add_atom("C", 100, 100)
+        molecule.add_bond(first, second)
+        before = molecule.snapshot()
+        with self.assertRaisesRegex(ValueError, "zero-length"):
+            molecule.add_click_bond(100, 100)
+        self.assertEqual(molecule.snapshot(), before)
+
     def test_unattached_bond_snaps_to_nearest_fifteen_degrees(self):
         for standard in (False, True):
             for start_existing in (False, True):

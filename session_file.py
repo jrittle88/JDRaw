@@ -7,6 +7,7 @@ import math
 from dataclasses import asdict, dataclass
 
 from model import (
+    MAX_ARROW_CURVATURE,
     ELEMENT_SYMBOLS, RING_TEMPLATES, AromaticCycle, ArrowAnnotation, Atom, Bond,
     BracketAnnotation, FreeformStroke, Molecule, OrbitalAnnotation, State, TextNote,
     is_valid_color,
@@ -91,26 +92,39 @@ class SessionSettings:
     bond_start: int | None
     pan_x: float = 0.0
     pan_y: float = 0.0
+    rotation_selection_mode: str = "rectangle"
+    click_bond_placement: bool = False
+    shape_kind: str = "rectangle"
+    shape_dashed: bool = False
+    shape_shadow: bool = False
+    shape_filled: bool = False
+    metallocene_kind: str = "staggered"
 
     def validate(self, state: SavedState) -> None:
-        from model import BRACKET_KINDS, TEXT_ALIGNMENTS
+        from model import (
+            BRACKET_KINDS, METALLOCENE_KINDS, ORBITAL_KIND_IDS, SHAPE_KINDS, TEXT_ALIGNMENTS,
+        )
 
         if (
             self.tool not in {"select", "bond", "charge", "ring", "benzene", "text",
-                              "arrow", "bracket", "pen", "erase", "orbital", "rotate-3d"}
+                              "arrow", "bracket", "shape", "pen", "erase", "orbital", "metallocene",
+                              "rotate-3d"}
             or self.element not in ELEMENT_SYMBOLS or self.cp_metal not in ELEMENT_SYMBOLS
             or self.atom_modifier not in {"positive", "negative", "radical", "lone-pair"}
             or self.ring_template not in RING_TEMPLATES
             or self.arrow_type not in {"reaction", "equilibrium", "biased-equilibrium",
                                        "resonance", "hypothetical", "retrosynthetic", "curved"}
             or self.bracket_kind not in BRACKET_KINDS
-            or self.orbital_kind not in {"s", "p", "d", "dz2"}
+            or self.shape_kind not in SHAPE_KINDS
+            or self.metallocene_kind not in METALLOCENE_KINDS
+            or self.orbital_kind not in ORBITAL_KIND_IDS
             or self.orbital_appearance not in {"black-white", "white-black"}
             or self.orbital_phase_style not in {"solid", "shaded"}
             or self.selection_mode not in {"rectangle", "freeform", "atom", "bond"}
+            or self.rotation_selection_mode not in {"rectangle", "freeform"}
             or not is_valid_color(self.active_color) or not is_valid_color(self.custom_color)
             or any(not 0 <= component <= 100 for component in self.custom_cmyk)
-            or not -1 <= self.arrow_curvature <= 1 or not 0.5 <= self.zoom <= 2
+            or not -MAX_ARROW_CURVATURE <= self.arrow_curvature <= MAX_ARROW_CURVATURE or not 0.5 <= self.zoom <= 2
             or any(not math.isfinite(value) or abs(value) > 10_000_000
                    for value in (self.pan_x, self.pan_y))
             or not self.font_family or len(self.font_family) > 200
@@ -207,6 +221,13 @@ def decode_session(data: bytes) -> Session:
             settings = payload["session"].get("settings")
             if isinstance(settings, dict) and "pan_x" not in settings and "pan_y" not in settings:
                 settings.update(pan_x=0.0, pan_y=0.0)
+            if isinstance(settings, dict):
+                settings.setdefault("rotation_selection_mode", "rectangle")
+                settings.setdefault("click_bond_placement", False)
+                settings.setdefault("shape_kind", "rectangle")
+                settings.setdefault("metallocene_kind", "staggered")
+                for name in ("shape_dashed", "shape_shadow", "shape_filled"):
+                    settings.setdefault(name, False)
         session = _decode(payload["session"], Session, max_items=1_000_000,
                           max_string=10_000_000)
         session.validate()

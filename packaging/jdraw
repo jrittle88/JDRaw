@@ -1,0 +1,3 @@
+#!/bin/sh
+# -s ignores ~/.local packages so they cannot shadow the system libraries.
+exec /usr/bin/python3 -s /usr/share/jdraw/main.py "$@"

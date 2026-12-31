@@ -9,8 +9,9 @@ from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from typing import get_args, get_origin, get_type_hints
 
 from model import (
-    AromaticCycle, ArrowAnnotation, Atom, Bond, BracketAnnotation, is_valid_color,
-    BRACKET_KINDS, FreeformStroke, Molecule, OrbitalAnnotation, TEXT_ALIGNMENTS, TextNote,
+    MAX_ARROW_CURVATURE, BOND_STEREO_STYLES,
+    ATOM_ANNOTATION_SCALE_FIELDS, AromaticCycle, ArrowAnnotation, Atom, Bond, BracketAnnotation, is_valid_color,
+    ANNOTATION_KINDS, ORBITAL_KIND_IDS, FreeformStroke, Molecule, OrbitalAnnotation, TEXT_ALIGNMENTS, TextNote,
 )
 
 
@@ -25,10 +26,7 @@ ANNOTATION_FIELDS = {
     "lone_pairs": ("lone_pairs", "lone_pair_offset", "lone_pair_rotation"),
     "radical_electrons": ("radical_electrons", "radical_offset", "radical_rotation"),
 }
-ANNOTATION_SCALE_FIELDS = {
-    "charge": "charge_scale", "lone_pairs": "lone_pair_scale",
-    "radical_electrons": "radical_scale",
-}
+ANNOTATION_SCALE_FIELDS = ATOM_ANNOTATION_SCALE_FIELDS
 ANNOTATION_LAYER_FIELDS = {
     "charge": "charge_layer", "lone_pairs": "lone_pair_layer",
     "radical_electrons": "radical_layer",
@@ -43,6 +41,7 @@ class CopiedAnnotation:
     rotation: float
     size_scale: float = 1.0
     layer: int = 0
+    offsets: tuple[tuple[float, float, float], ...] = ()
 
 
 @dataclass
@@ -106,6 +105,7 @@ def copy_selection(
                 kind, value, (x - atom.x, y - atom.y), getattr(atom, rotation_field),
                 getattr(atom, ANNOTATION_SCALE_FIELDS[kind]),
                 getattr(atom, ANNOTATION_LAYER_FIELDS[kind]),
+                tuple(molecule.lone_pair_offsets(index)) if kind == "lone_pairs" else (),
             ))
         elif kind in OBJECT_FIELDS:
             source = getattr(molecule, OBJECT_FIELDS[kind])
@@ -153,15 +153,16 @@ def _decode(value, expected, *, max_items: int = 10000, max_string: int = 10000)
                 "radical_scale": 1.0, "charge_layer": 0, "lone_pair_layer": 0,
                 "radical_layer": 0, "font_family": "Sans", "font_size": 0.0,
                 "font_bold": True, "font_italic": False, "font_underline": False,
-                "show_vertex": False, "hydrogen_reduction": 0,
+                "show_vertex": False, "hydrogen_reduction": 0, "lone_pair_offsets": [],
                 **value,
             }
         if expected is Bond and isinstance(value, dict):
             value = {"partial": False, **value}
         if expected is CopiedAnnotation and isinstance(value, dict):
-            value = {"size_scale": 1.0, **value}
+            value = {"size_scale": 1.0, "offsets": [], **value}
         if expected is BracketAnnotation and isinstance(value, dict):
-            value = {"kind": "square-pair", "size_scale": 1.0, **value}
+            value = {"kind": "square-pair", "size_scale": 1.0, "dashed": False,
+                     "shadow": False, "filled": False, **value}
         if expected is TextNote and isinstance(value, dict) and "mirrored" not in value:
             value = {**value, "mirrored": False}
         if expected is TextNote and isinstance(value, dict):
@@ -208,6 +209,7 @@ def _validate(selection: ClipboardSelection, *, allow_empty: bool = False) -> No
             or not 0 <= atom.radical_electrons <= 127
             or not 0 <= atom.explicit_hydrogens <= 255
             or not 0 <= atom.hydrogen_reduction <= 255
+            or len(atom.lone_pair_offsets) > 6
             or any(not 0.01 <= getattr(atom, field) <= 100 for field in (
                 "label_scale", "charge_scale", "lone_pair_scale", "radical_scale"
             )) or not (atom.font_size == 0 or 1 <= atom.font_size <= 1000)
@@ -219,7 +221,7 @@ def _validate(selection: ClipboardSelection, *, allow_empty: bool = False) -> No
         edge = frozenset((bond.first, bond.second))
         if (len(edge) != 2 or min(edge) < 0 or max(edge) >= len(selection.atoms)
             or edge in edges or bond.order not in (1, 2, 3) or not is_valid_color(bond.color)
-            or bond.stereo not in ("plain", "wedge", "hashed", "wavy")
+            or bond.stereo not in BOND_STEREO_STYLES
             or bond.stereo != "plain" and bond.order != 1
             or bond.partial and (bond.order == 3 or bond.stereo != "plain")
             or not 0 <= bond.width <= 1200):
@@ -244,16 +246,16 @@ def _validate(selection: ClipboardSelection, *, allow_empty: bool = False) -> No
         if (not is_valid_color(arrow.color) or arrow.kind not in (
             "reaction", "equilibrium", "biased-equilibrium", "resonance",
             "hypothetical", "retrosynthetic", "curved",
-        ) or not -1 <= arrow.curvature <= 1 or not 0.01 <= arrow.size_scale <= 100):
+        ) or not -MAX_ARROW_CURVATURE <= arrow.curvature <= MAX_ARROW_CURVATURE or not 0.01 <= arrow.size_scale <= 100):
             raise ValueError("Invalid arrow in clipboard.")
     for orbital in selection.orbitals:
-        if (orbital.kind not in ("s", "p", "d", "dz2")
+        if (orbital.kind not in ORBITAL_KIND_IDS
             or orbital.appearance not in ("black-white", "white-black")
             or orbital.phase_style not in ("solid", "shaded")
             or orbital.width <= 0 or orbital.height <= 0):
             raise ValueError("Invalid orbital in clipboard.")
     for bracket in selection.brackets:
-        if (not is_valid_color(bracket.color) or bracket.kind not in BRACKET_KINDS
+        if (not is_valid_color(bracket.color) or bracket.kind not in ANNOTATION_KINDS
             or not 0.01 <= bracket.size_scale <= 100):
             raise ValueError("Invalid bracket in clipboard.")
     for stroke in selection.strokes:
@@ -263,7 +265,8 @@ def _validate(selection: ClipboardSelection, *, allow_empty: bool = False) -> No
         limits = {"charge": (-128, 127), "lone_pairs": (1, 6), "radical_electrons": (1, 127)}
         if (annotation.kind not in limits or not annotation.value
             or not limits[annotation.kind][0] <= annotation.value <= limits[annotation.kind][1]
-            or not 0.01 <= annotation.size_scale <= 100):
+            or not 0.01 <= annotation.size_scale <= 100
+            or len(annotation.offsets) > 6):
             raise ValueError("Invalid atom annotation in clipboard.")
 
 
@@ -343,6 +346,8 @@ def paste_selection(
             setattr(atom, rotation_field, annotation.rotation)
             setattr(atom, ANNOTATION_SCALE_FIELDS[annotation.kind], annotation.size_scale)
             setattr(atom, ANNOTATION_LAYER_FIELDS[annotation.kind], annotation.layer)
+            if annotation.kind == "lone_pairs":
+                atom.lone_pair_offsets = annotation.offsets[:annotation.value]
             objects.add((annotation.kind, target))
     molecule.select_atoms(set(range(base, len(molecule.atoms))))
     molecule.commit(before)

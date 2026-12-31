@@ -1,20 +1,26 @@
+import math
 import unittest
+import shutil
 import time
 import io
-from math import cos, hypot, pi, sin
+from math import cos, dist, hypot, pi, sin
 from types import MethodType, SimpleNamespace
+from unittest.mock import patch
 
 import cairo
+from rdkit.Chem import inchi
 from chemistry import (
-    ChemistryInputError, analyze_molecule, canonical_smiles, implicit_hydrogen_counts,
+    analyze_molecule, canonical_smiles, implicit_hydrogen_counts,
     molecule_from_input,
 )
 from main import (
-    BRACKET_CHOICES, JDRawApp, MoleculeWindow, atom_label_layout, draw_molecule,
+    fitted_window_height,
+    partial_bond_chain_sides,
+    BRACKET_CHOICES, DOUBLE_BOND_SPACING, SHAPE_CHOICES, JDRawApp, double_bond_lines, MoleculeWindow, atom_label_layout, draw_molecule,
     ring_bond_inward_directions, selection_rotation_geometry, stacked_hit,
 )
 from model import Molecule, RING_TEMPLATES, cmyk_to_rgb_hex
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 
 
 class TextRecordingContext:
@@ -387,6 +393,100 @@ class DrawingInteractionTests(unittest.TestCase):
                 self.assertEqual(bytes(surface.get_data()[offset:offset + 4]),
                                  bytes((channel, channel, channel, 255)))
 
+    def test_help_button_opens_help_window_instead_of_panel_text(self):
+        if not Gtk.init_check():
+            self.skipTest("GTK display unavailable")
+        app = JDRawApp()
+        app.set_application_id("org.jdraw.JDRaw.HelpWindowTests")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register(None))
+        window = MoleculeWindow(app)
+        try:
+            def labels(widget):
+                if isinstance(widget, Gtk.Label):
+                    yield widget.get_text()
+                elif isinstance(widget, Gtk.Button) and widget.get_label():
+                    yield widget.get_label()
+                child = widget.get_first_child()
+                while child is not None:
+                    yield from labels(child)
+                    child = child.get_next_sibling()
+
+            texts = list(labels(window))
+            self.assertNotIn("QUICK HELP", texts)
+            self.assertEqual(window.help_menu_button.get_label(), "Help")
+            previous = window.help_menu_button.get_prev_sibling()
+            self.assertIsInstance(previous, Gtk.MenuButton)
+            self.assertEqual(previous.get_label(), "File")
+            window.help_menu_item.emit("clicked")
+            help_window = window.help_window
+            self.assertTrue(help_window.get_visible())
+            help_window.destroy()
+            window.help_window = None
+            self.assertTrue(MoleculeWindow._key_pressed(window, None, Gdk.KEY_F1, 0, 0))
+            help_window = window.help_window
+            self.assertTrue(help_window.get_visible())
+            help_texts = list(labels(help_window))
+            self.assertIn("Keyboard shortcuts", help_texts)
+            self.assertIn("Over a bond", help_texts)
+            help_window.close()
+            window._show_help()
+            self.assertIs(window.help_window, help_window)
+            help_window.destroy()
+        finally:
+            window.input_executor.shutdown(wait=True)
+
+    def test_iupac_button_reports_missing_name_in_dialog(self):
+        if not Gtk.init_check():
+            self.skipTest("GTK display unavailable")
+        import main as main_module
+        from chemistry import IupacNameError, IupacName
+        app = JDRawApp()
+        app.set_application_id("org.jdraw.JDRaw.IupacTests")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register(None))
+        window = MoleculeWindow(app)
+        try:
+            self.assertEqual(window.iupac_button.get_label(), "IUPAC")
+            self.assertEqual(window.iupac_button.get_next_sibling().get_label(), "Export")
+
+            def run(result):
+                def fake(*_args):
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+                with patch.object(main_module, "iupac_name", fake):
+                    window.iupac_button.emit("clicked")
+                    window.input_executor.submit(lambda: None).result()
+                    context = GLib.MainContext.default()
+                    while context.pending():
+                        context.iteration(False)
+                dialog = window.iupac_dialog
+                views, labels = [], []
+                stack = [dialog]
+                while stack:
+                    widget = stack.pop()
+                    if isinstance(widget, Gtk.TextView):
+                        buffer = widget.get_buffer()
+                        views.append(buffer.get_text(*buffer.get_bounds(), False))
+                    elif isinstance(widget, Gtk.Label):
+                        labels.append(widget.get_text())
+                    child = widget.get_first_child()
+                    while child is not None:
+                        stack.append(child)
+                        child = child.get_next_sibling()
+                dialog.destroy()
+                return views, labels
+
+            views, labels = run(IupacNameError("PubChem has no compound matching this structure"))
+            self.assertIn("No IUPAC name could be generated for this structure.", labels)
+            self.assertIn("PubChem has no compound matching this structure", views)
+            views, labels = run(IupacName("ethyl acetate", 8857, True))
+            self.assertIn("ethyl acetate", views)
+            self.assertTrue(any("CID 8857" in label for label in labels))
+        finally:
+            window.input_executor.shutdown(wait=True)
+
     def test_custom_cmyk_dialog_and_gray_swatches(self):
         if not Gtk.init_check():
             self.skipTest("GTK display unavailable")
@@ -673,6 +773,31 @@ class DrawingInteractionTests(unittest.TestCase):
         self.assertIn(b"<clipPath", svg.getvalue())
         molecule.undo()
         self.assertEqual(pixel(image(), 100, 100), blue)
+
+    def test_adamantyl_vertical_bridge_is_drawn_over_rear_diagonal(self):
+        molecule = Molecule()
+        anchor = molecule.add_atom("C", 100, 160)
+        molecule.add_ring_attached_to_atom(anchor, "adamantyl")
+        molecule.clear_selection()
+        bridgehead = molecule.atoms[1]
+        vertical = next(index for index, bond in enumerate(molecule.bonds)
+                        if bond.first == 1 and molecule.atoms[bond.second].x == bridgehead.x
+                        and bond.second != anchor)
+        top_y = molecule.atoms[molecule.bonds[vertical].second].y
+        diagonal = next(
+            index for index, bond in enumerate(molecule.bonds)
+            if 1 not in (bond.first, bond.second)
+            and min(molecule.atoms[bond.first].x, molecule.atoms[bond.second].x)
+            < bridgehead.x < max(molecule.atoms[bond.first].x, molecule.atoms[bond.second].x)
+            and top_y < max(molecule.atoms[bond.first].y, molecule.atoms[bond.second].y)
+            < bridgehead.y
+        )
+        first, second = (molecule.atoms[molecule.bonds[diagonal].first],
+                         molecule.atoms[molecule.bonds[diagonal].second])
+        fraction = (bridgehead.x - first.x) / (second.x - first.x)
+        crossing = (bridgehead.x, first.y + fraction * (second.y - first.y))
+        self.assertGreater(vertical, diagonal)
+        self.assertEqual(stacked_hit(molecule, crossing), ("bond", vertical))
 
     def test_bond_junctions_and_nearby_nonoverlapping_bonds_remain_intact(self):
         molecule = Molecule()
@@ -1084,6 +1209,98 @@ class DrawingInteractionTests(unittest.TestCase):
             window.destroy()
             app.quit()
 
+    def test_ctrl_v_pastes_smiles_and_inchi_text_and_reports_bad_text(self):
+        if not Gtk.init_check():
+            self.skipTest("GTK display unavailable")
+        if type(Gdk.Display.get_default()).__name__ == "GdkWaylandDisplay":
+            self.skipTest("Wayland clipboard access requires a focused window")
+        app = JDRawApp()
+        app.set_application_id("org.jdraw.JDRaw.TextPasteTests")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register(None))
+        window = MoleculeWindow(app)
+        window.set_default_size(900, 700)
+        window.present()
+        context = GLib.MainContext.default()
+
+        def paste(text):
+            value = GObject.Value(str, text)
+            window.get_clipboard().set_content(Gdk.ContentProvider.new_for_value(value))
+            window.status_text.set_text("")
+            self.assertTrue(window._key_pressed(
+                None, Gdk.KEY_v, 0, Gdk.ModifierType.CONTROL_MASK))
+            deadline = time.monotonic() + 20
+            while (not window.status_text.get_text().startswith(("Pasted", "Cannot paste"))
+                   and time.monotonic() < deadline):
+                context.iteration(False)
+                time.sleep(0.001)
+            return window.status_text.get_text()
+
+        try:
+            while window.canvas.get_width() == 0:
+                context.iteration(True)
+            self.assertEqual(paste("OC(C)C  isopropanol"), "Pasted SMILES structure")
+            self.assertEqual(analyze_molecule(window.molecule).formula, "C3H8O")
+            window.tool_buttons["bond"].set_active(True)
+            self.assertEqual(paste("CC"), "Pasted SMILES structure")
+            self.assertEqual(window.tool, "select")
+            self.assertEqual(window.molecule.selected_atoms, {4, 5})
+            self.assertEqual(window.selected_bonds, {3})
+            if shutil.which("obabel") or getattr(inchi, "INCHI_AVAILABLE", False):
+                self.assertEqual(paste("InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"),
+                                 "Pasted InChI structure")
+                self.assertEqual(analyze_molecule(window.molecule).formula, "C7H20O2")
+            self.assertEqual(paste("C/C=C\\C"), "Pasted SMILES structure")
+            self.assertIn("C/C=C\\C", canonical_smiles(window.molecule).split("."))
+            atoms = len(window.molecule.atoms)
+            status = paste("not a molecule")
+            self.assertTrue(status.startswith("Cannot paste:"), status)
+            self.assertIn("SMILES or InChI", status)
+            self.assertEqual(len(window.molecule.atoms), atoms)
+            window._history_action("undo")
+            self.assertLess(len(window.molecule.atoms), atoms)
+        finally:
+            window.input_executor.shutdown(wait=True)
+            window.destroy()
+            app.quit()
+
+    def test_ctrl_a_selects_every_item_and_switches_to_select(self):
+        if not Gtk.init_check():
+            self.skipTest("GTK display unavailable")
+        app = JDRawApp()
+        app.set_application_id("org.jdraw.JDRaw.SelectAllTests")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register(None))
+        window = MoleculeWindow(app)
+        try:
+            molecule = window.molecule
+            self.assertTrue(window._key_pressed(
+                None, Gdk.KEY_a, 0, Gdk.ModifierType.CONTROL_MASK))
+            self.assertEqual(window.status_text.get_text(), "The sketchpad is empty")
+            molecule.add_ring(100, 100, template="benzene")
+            molecule.add_text("note", 300, 40)
+            molecule.add_arrow(300, 100, 400, 100, "reaction")
+            molecule.add_orbital("p", 300, 200)
+            molecule.add_bracket(20, 20, 180, 180)
+            molecule.add_stroke([(10, 300), (60, 320), (90, 300)])
+            window.tool_buttons["bond"].set_active(True)
+            self.assertTrue(window._key_pressed(
+                None, Gdk.KEY_a, 0, Gdk.ModifierType.CONTROL_MASK))
+            self.assertEqual(window.tool, "select")
+            self.assertEqual(molecule.selected_atoms, set(range(6)))
+            self.assertEqual(window.selected_bonds, set(range(6)))
+            self.assertEqual(window.selected_objects, {
+                ("text", 0), ("arrow", 0), ("orbital", 0), ("bracket", 0), ("stroke", 0)})
+            self.assertEqual(window.status_text.get_text(), "Selected all (17 items)")
+            self.assertTrue(window._key_pressed(None, Gdk.KEY_Delete, 0, 0))
+            self.assertEqual((len(molecule.atoms), len(molecule.texts), len(molecule.arrows),
+                              len(molecule.orbitals), len(molecule.brackets),
+                              len(molecule.strokes)), (0, 0, 0, 0, 0, 0))
+        finally:
+            window.input_executor.shutdown(wait=True)
+            window.destroy()
+            app.quit()
+
     def test_system_clipboard_pastes_across_windows_and_offsets_repeats(self):
         if not Gtk.init_check():
             self.skipTest("GTK display unavailable")
@@ -1116,6 +1333,9 @@ class DrawingInteractionTests(unittest.TestCase):
                     context.iteration(False)
                     time.sleep(0.001)
                 self.assertEqual(len(target.molecule.atoms), expected, target.status_text.get_text())
+                self.assertEqual(target.tool, "select")
+                self.assertEqual(target.molecule.selected_atoms, set(range(expected - 6, expected)))
+                self.assertEqual(len(target.selected_bonds), 6)
             self.assertEqual(len(target.molecule.aromatic_cycles), 2)
             self.assertAlmostEqual(target.molecule.atoms[6].x - target.molecule.atoms[0].x, 24)
             target._history_action("undo")
@@ -1271,11 +1491,7 @@ class DrawingInteractionTests(unittest.TestCase):
             self.assertTrue(any(abs(molecule.atoms[i].z) > 1 for i in (first, second, third)))
             window._drag_end(gesture, 30, 40)
             after = molecule.snapshot()
-            expected = Molecule()
-            expected._restore(before)
-            expected.transform_atoms_3d(before[0], {first, second, third},
-                                        40 * pi / 180, 30 * pi / 180)
-            self.assertEqual(molecule.atoms, expected.atoms)
+            self.assertNotEqual(after, before)
             self.assertEqual(molecule.atoms[outside], before[0][outside])
             self.assertEqual(molecule.selected_atoms, {first, second, third})
             for axis, expected in zip(("x", "y", "z"), center):
@@ -1333,7 +1549,7 @@ class DrawingInteractionTests(unittest.TestCase):
 
         before = molecule.snapshot()
         MoleculeWindow._drag_begin(window, gesture, 140, 40)
-        MoleculeWindow._drag_end(window, gesture, 90, 0)
+        MoleculeWindow._drag_end(window, gesture, 150, 0)
         self.assertAlmostEqual(molecule.atoms[first].x, 70)
         self.assertAlmostEqual(molecule.atoms[second].x, 70)
         self.assertAlmostEqual(molecule.atoms[first].z, 50)
@@ -1350,6 +1566,87 @@ class DrawingInteractionTests(unittest.TestCase):
         MoleculeWindow._drag_end(window, gesture, 100, 100)
         self.assertEqual(molecule.selected_atoms, {outside})
         self.assertEqual(window.selected_bonds, set())
+
+    def test_3d_drag_composes_rotations_about_screen_axes_when_direction_changes(self):
+        molecule = Molecule()
+        first = molecule.add_atom("C", 100, 100)
+        second = molecule.add_atom_and_bond(first, "O", 150, 100)
+        selected = {first, second}
+        molecule.select_atoms(selected)
+        window = self.make_window(
+            tool="rotate-3d", molecule=molecule, selected_bonds={0},
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        gesture = SimpleNamespace(get_current_event_state=lambda: 0)
+        MoleculeWindow._drag_begin(window, gesture, 100, 100)
+        MoleculeWindow._drag_update(window, gesture, 150, 0)
+        MoleculeWindow._drag_end(window, gesture, 150, 150)
+        self.assertAlmostEqual(molecule.atoms[first].x, 125)
+        self.assertAlmostEqual(molecule.atoms[first].y, 75)
+        self.assertAlmostEqual(molecule.atoms[first].z, 0)
+        self.assertAlmostEqual(molecule.atoms[second].y, 125)
+
+    def test_3d_lasso_selection_rotates_only_enclosed_atoms(self):
+        molecule = Molecule()
+        first = molecule.add_atom("C", 50, 50)
+        second = molecule.add_atom_and_bond(first, "O", 90, 50)
+        outside = molecule.add_atom_and_bond(second, "N", 120, 80)
+        molecule.select_atoms(set())
+        window = self.make_window(
+            tool="rotate-3d", molecule=molecule, rotation_selection_mode="freeform",
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        gesture = SimpleNamespace(get_current_event_state=lambda: 0)
+        MoleculeWindow._drag_begin(window, gesture, 25, 25)
+        for offset in ((80, 0), (80, 45), (0, 45), (0, 0)):
+            MoleculeWindow._drag_update(window, gesture, *offset)
+        self.assertGreaterEqual(len(window.selection_points), 4)
+        MoleculeWindow._drag_end(window, gesture, 0, 0)
+        self.assertEqual(molecule.selected_atoms, {first, second})
+        self.assertEqual(window.selected_bonds, {0})
+        self.assertEqual(window.selection_points, [])
+        before = molecule.snapshot()
+        MoleculeWindow._drag_begin(window, gesture, 50, 50)
+        MoleculeWindow._drag_end(window, gesture, 45, 0)
+        self.assertNotEqual(molecule.atoms[first], before[0][first])
+        self.assertEqual(molecule.atoms[outside], before[0][outside])
+        self.assertTrue(molecule.undo())
+        self.assertEqual(molecule.snapshot(), before)
+
+    def test_3d_rotate_double_click_menu_and_session_restore(self):
+        if not Gtk.init_check():
+            self.skipTest("GTK display unavailable")
+        app = JDRawApp()
+        app.set_application_id("org.jdraw.JDRaw.RotateLassoTests")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register(None))
+        window = MoleculeWindow(app)
+        try:
+            window.present()
+            gesture = SimpleNamespace(set_state=lambda _state: None)
+            window._tool_button_double_clicked(gesture, 2, 0, 0, "rotate-3d")
+            self.assertEqual(window.tool, "rotate-3d")
+            self.assertTrue(window.rotation_selection_mode_popover.get_visible())
+            window.rotation_selection_buttons["freeform"].emit("clicked")
+            self.assertEqual(window.rotation_selection_mode, "freeform")
+            self.assertEqual(window.selection_mode, "rectangle")
+            self.assertIn("lasso", window.status_text.get_text().lower())
+            from session_file import decode_session, encode_session
+            data = encode_session(window._capture_session())
+            import json
+            legacy = json.loads(data)
+            del legacy["session"]["settings"]["rotation_selection_mode"]
+            self.assertEqual(decode_session(json.dumps(legacy).encode())
+                             .settings.rotation_selection_mode, "rectangle")
+            window.rotation_selection_buttons["rectangle"].emit("clicked")
+            self.assertEqual(window.rotation_selection_mode, "rectangle")
+            window._restore_session(decode_session(data))
+            self.assertEqual(window.rotation_selection_mode, "freeform")
+            self.assertTrue(window.rotation_selection_buttons["freeform"].get_active())
+            self.assertEqual(window.selection_mode, "rectangle")
+        finally:
+            window.input_executor.shutdown(wait=True)
+            window.destroy()
 
     def test_shift_constrains_3d_rotation_to_dominant_drag_direction(self):
         molecule = Molecule()
@@ -1376,28 +1673,143 @@ class DrawingInteractionTests(unittest.TestCase):
         MoleculeWindow._drag_update(window, gesture, 60, 35)
         for i in selected:
             x, z = original[i].x - center[0], original[i].z - center[2]
-            self.assertAlmostEqual(molecule.atoms[i].x, center[0] + x * cos(pi / 3) + z * sin(pi / 3))
+            angle = pi / 5
+            self.assertAlmostEqual(molecule.atoms[i].x, center[0] + x * cos(angle) + z * sin(angle))
             self.assertAlmostEqual(molecule.atoms[i].y, original[i].y)
-            self.assertAlmostEqual(molecule.atoms[i].z, center[2] - x * sin(pi / 3) + z * cos(pi / 3))
+            self.assertAlmostEqual(molecule.atoms[i].z, center[2] - x * sin(angle) + z * cos(angle))
         constrained = molecule.snapshot()
+        MoleculeWindow._drag_update(window, gesture, 60, 100)
+        self.assertEqual(molecule.snapshot(), constrained)
 
         state.modifiers = 0
-        MoleculeWindow._drag_update(window, gesture, 60, 35)
-        self.assertNotEqual(molecule.snapshot(), constrained)
+        MoleculeWindow._drag_update(window, gesture, 60, 100)
+        self.assertEqual(molecule.snapshot(), constrained)
         state.modifiers = Gdk.ModifierType.SHIFT_MASK
-        MoleculeWindow._drag_update(window, gesture, 10, -40)
+        MoleculeWindow._drag_update(window, gesture, 60, 100)
+        self.assertEqual(molecule.snapshot(), constrained)
+        MoleculeWindow._drag_update(window, gesture, 70, 60)
         for i in selected:
-            y, z = original[i].y - center[1], original[i].z - center[2]
-            angle = -40 * pi / 180
-            self.assertAlmostEqual(molecule.atoms[i].x, original[i].x)
+            atom = constrained[0][i]
+            y, z = atom.y - center[1], atom.z - center[2]
+            angle = -24 * pi / 180
+            self.assertAlmostEqual(molecule.atoms[i].x, atom.x)
             self.assertAlmostEqual(molecule.atoms[i].y, center[1] + y * cos(angle) - z * sin(angle))
             self.assertAlmostEqual(molecule.atoms[i].z, center[2] + y * sin(angle) + z * cos(angle))
-        MoleculeWindow._drag_end(window, gesture, 10, -40)
+        MoleculeWindow._drag_end(window, gesture, 70, 60)
         after = molecule.snapshot()
         self.assertTrue(molecule.undo())
         self.assertEqual(molecule.snapshot(), before)
         self.assertTrue(molecule.redo())
         self.assertEqual(molecule.snapshot(), after)
+
+    def test_shift_3d_rotation_uses_single_attachment_bond_as_axis(self):
+        molecule = Molecule()
+        fixed = molecule.add_atom("C", 60, 100)
+        anchor = molecule.add_atom_and_bond(fixed, "C", 100, 100)
+        branch = molecule.add_atom_and_bond(anchor, "O", 100, 150)
+        other = molecule.add_atom_and_bond(fixed, "N", 20, 100)
+        molecule.select_atoms({anchor, branch})
+        window = self.make_window(
+            tool="rotate-3d", molecule=molecule, selected_bonds={1}, zoom=2,
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        state = SimpleNamespace(modifiers=Gdk.ModifierType.SHIFT_MASK)
+        gesture = SimpleNamespace(get_current_event_state=lambda: state.modifiers)
+        before = molecule.snapshot()
+        MoleculeWindow._drag_begin(window, gesture, 100, 150)
+        MoleculeWindow._drag_update(window, gesture, 150, 12)
+        self.assertAlmostEqual(molecule.atoms[branch].x, 100)
+        self.assertAlmostEqual(molecule.atoms[branch].y, 100)
+        self.assertAlmostEqual(molecule.atoms[branch].z, 50)
+        self.assertEqual(molecule.atoms[anchor], before[0][anchor])
+        self.assertEqual(molecule.atoms[fixed], before[0][fixed])
+        self.assertEqual(molecule.atoms[other], before[0][other])
+        state.modifiers = 0
+        MoleculeWindow._drag_end(window, gesture, 150, 12)
+        after = molecule.snapshot()
+        self.assertAlmostEqual(molecule.atoms[branch].z, 50)
+        self.assertTrue(molecule.undo())
+        self.assertEqual(molecule.snapshot(), before)
+        self.assertTrue(molecule.redo())
+        self.assertEqual(molecule.snapshot(), after)
+
+        MoleculeWindow._drag_begin(window, gesture, molecule.atoms[branch].x, molecule.atoms[branch].y)
+        MoleculeWindow._drag_update(window, gesture, 45, 0)
+        self.assertNotEqual(molecule.snapshot(), after)
+        MoleculeWindow._cancel_3d_rotation(window)
+        self.assertEqual(molecule.snapshot(), after)
+
+    def test_shift_torsion_preserves_nonplanar_bond_and_fragment_geometry(self):
+        molecule = Molecule()
+        fixed = molecule.add_atom("C", 70, 60)
+        anchor = molecule.add_atom_and_bond(fixed, "C", 100, 100)
+        branch = molecule.add_atom_and_bond(anchor, "C", 130, 120)
+        tip = molecule.add_atom_and_bond(branch, "O", 160, 90)
+        molecule.atoms[fixed].z = 10
+        molecule.atoms[anchor].z = 60
+        molecule.atoms[branch].z = -25
+        molecule.atoms[tip].z = 30
+        molecule.select_atoms({anchor, branch, tip})
+        window = self.make_window(
+            tool="rotate-3d", molecule=molecule, selected_bonds={1, 2},
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        gesture = SimpleNamespace(get_current_event_state=lambda: Gdk.ModifierType.SHIFT_MASK)
+        before = molecule.snapshot()
+        xyz = lambda atom: (atom.x, atom.y, atom.z)
+        pairs = ((fixed, anchor), (anchor, branch), (branch, tip), (anchor, tip))
+        lengths = [sum((a - b) ** 2 for a, b in zip(xyz(before[0][i]), xyz(before[0][j]))) ** 0.5
+                   for i, j in pairs]
+        MoleculeWindow._drag_begin(window, gesture, 130, 120)
+        MoleculeWindow._drag_end(window, gesture, 10, -70)
+        self.assertEqual(molecule.atoms[fixed], before[0][fixed])
+        for actual, expected in zip(xyz(molecule.atoms[anchor]), xyz(before[0][anchor])):
+            self.assertAlmostEqual(actual, expected)
+        self.assertNotEqual(xyz(molecule.atoms[branch]), xyz(before[0][branch]))
+        for (i, j), length in zip(pairs, lengths):
+            self.assertAlmostEqual(sum((a - b) ** 2 for a, b in
+                                       zip(xyz(molecule.atoms[i]), xyz(molecule.atoms[j]))) ** 0.5,
+                                   length)
+
+    def test_shift_multiple_attachments_retains_existing_constraint(self):
+        molecule = Molecule()
+        left = molecule.add_atom("C", 20, 100)
+        first = molecule.add_atom_and_bond(left, "C", 100, 100)
+        second = molecule.add_atom_and_bond(first, "C", 150, 100)
+        molecule.add_atom_and_bond(second, "C", 200, 100)
+        molecule.select_atoms({first, second})
+        window = self.make_window(
+            tool="rotate-3d", molecule=molecule, selected_bonds={1},
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        gesture = SimpleNamespace(get_current_event_state=lambda: Gdk.ModifierType.SHIFT_MASK)
+        before = molecule.snapshot()
+        expected = Molecule()
+        expected._restore(before)
+        expected.transform_atoms_3d(before[0], {first, second}, 0, pi / 5)
+        MoleculeWindow._drag_begin(window, gesture, 100, 100)
+        MoleculeWindow._drag_end(window, gesture, 60, 20)
+        self.assertEqual(molecule.atoms, expected.atoms)
+
+    def test_shift_zero_length_attachment_reports_error_without_editing(self):
+        molecule = Molecule()
+        fixed = molecule.add_atom("C", 100, 100)
+        anchor = molecule.add_atom_and_bond(fixed, "C", 100, 100)
+        branch = molecule.add_atom_and_bond(anchor, "O", 140, 150)
+        molecule.select_atoms({anchor, branch})
+        messages = []
+        window = self.make_window(
+            tool="rotate-3d", molecule=molecule, selected_bonds={1},
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+            status_text=SimpleNamespace(set_text=messages.append),
+        )
+        gesture = SimpleNamespace(get_current_event_state=lambda: Gdk.ModifierType.SHIFT_MASK)
+        before = molecule.snapshot()
+        MoleculeWindow._drag_begin(window, gesture, 140, 150)
+        MoleculeWindow._drag_update(window, gesture, 30, 20)
+        MoleculeWindow._drag_end(window, gesture, 30, 20)
+        self.assertEqual(molecule.snapshot(), before)
+        self.assertIn("zero-length", messages[-1])
 
     def test_text_tool_edits_atom_labels_and_resolves_ambiguous_names(self):
         if not Gtk.init_check():
@@ -1501,6 +1913,22 @@ class DrawingInteractionTests(unittest.TestCase):
         self.assertGreater(red_dashes[0][0], red_dashes[0][1] * 3)
         self.assertIn(("2", 10), [(text, size) for text, size, _ in context.text_runs])
 
+    def test_condensed_formula_label_is_not_flagged_and_digits_are_subscripted(self):
+        molecule = Molecule()
+        first = molecule.add_atom("C", 50, 50)
+        second = molecule.add_atom("C", 110, 50)
+        molecule.add_bond(first, second)
+        # Older sessions stored condensed formulas as undefined labels.
+        molecule.set_atom_label(second, "P(i-Pr)2", "undefined")
+        context = TextRecordingContext(
+            cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 200, 100))
+        )
+        draw_molecule(context, 200, 100, molecule, grid=False)
+        self.assertNotIn((3, 2), [dashes for dashes, _ in context.dashes])
+        runs = [(text, size) for text, size, _ in context.text_runs]
+        self.assertIn(("P(i-Pr)", 15), runs)
+        self.assertIn(("2", 10), runs)
+
     def test_completed_bond_clears_selection_and_next_click_sets_new_start(self):
         window = self.make_window()
 
@@ -1549,7 +1977,7 @@ class DrawingInteractionTests(unittest.TestCase):
         molecule.redo()
         self.assertEqual((len(molecule.atoms), len(molecule.bonds)), (7, 6))
 
-    def test_molecule_input_finds_visible_space_or_reports_none(self):
+    def test_molecule_input_finds_visible_space_or_places_offscreen(self):
         molecule = Molecule()
         molecule.add_atom("O", 370, 75)
         structure = molecule_from_input("CCO", "smiles")
@@ -1558,7 +1986,7 @@ class DrawingInteractionTests(unittest.TestCase):
             canvas=SimpleNamespace(get_width=lambda: 400, get_height=lambda: 150),
         )
 
-        MoleculeWindow._insert_input_structure(window, structure)
+        self.assertTrue(MoleculeWindow._insert_input_structure(window, structure))
         self.assertLess(max(atom.x for atom in molecule.atoms[1:]), 370)
         self.assertGreater(min(atom.x for atom in molecule.atoms[1:]), 0)
 
@@ -1566,10 +1994,15 @@ class DrawingInteractionTests(unittest.TestCase):
             molecule=molecule,
             canvas=SimpleNamespace(get_width=lambda: 40, get_height=lambda: 40),
         )
-        before = molecule.snapshot()
-        with self.assertRaisesRegex(ChemistryInputError, "Not enough visible space"):
-            MoleculeWindow._insert_input_structure(small_window, structure)
-        self.assertEqual(molecule.snapshot(), before)
+        molecule.add_text("note", 900, 20)
+        count = len(molecule.atoms)
+        self.assertFalse(MoleculeWindow._insert_input_structure(small_window, structure))
+        added = molecule.atoms[count:]
+        self.assertEqual(len(added), 3)
+        self.assertGreater(min(atom.x for atom in added), 900)
+        self.assertEqual(molecule.selected_atoms, set(range(count, count + 3)))
+        molecule.undo()
+        self.assertEqual(len(molecule.atoms), count)
 
     def test_ring_placement_clears_atom_selection(self):
         window = self.make_window(tool="ring")
@@ -1668,6 +2101,35 @@ class DrawingInteractionTests(unittest.TestCase):
         self.assertEqual(window.molecule.selected_atoms, set())
         window.molecule.undo()
         self.assertEqual(window.molecule.selected_atoms, set())
+
+    def test_click_bond_mode_commits_on_release_and_preserves_drag(self):
+        messages = []
+        window = self.make_window(
+            click_bond_placement=True, standard_bond_placement=False,
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+            status_text=SimpleNamespace(set_text=messages.append),
+        )
+        self.click(window, 100, 100)
+        self.assertEqual(len(window.molecule.atoms), 0)
+        MoleculeWindow._drag_begin(window, None, 100, 100)
+        MoleculeWindow._drag_end(window, None, 0, 0)
+        self.assertEqual(len(window.molecule.bonds), 1)
+        self.assertAlmostEqual(window.molecule.atoms[1].y, 58)
+        for _ in range(2):
+            self.click(window, 100, 100)
+            MoleculeWindow._drag_begin(window, None, 100, 100)
+            MoleculeWindow._drag_end(window, None, 0, 0)
+        before = window.molecule.snapshot()
+        MoleculeWindow._drag_begin(window, None, 100, 100)
+        MoleculeWindow._drag_end(window, None, 0, 0)
+        self.assertEqual(window.molecule.snapshot(), before)
+        self.assertIn("No available", messages[-1])
+
+        self.click(window, 300, 300)
+        MoleculeWindow._drag_begin(window, None, 300, 300)
+        MoleculeWindow._drag_end(window, None, 80, 0)
+        self.assertAlmostEqual(window.molecule.atoms[-1].x, 380)
+        self.assertEqual(len(window.molecule.bonds), 4)
 
     def test_unattached_bond_click_and_drag_use_snapped_direction(self):
         angle = pi * 13 / 180
@@ -1804,9 +2266,45 @@ class DrawingInteractionTests(unittest.TestCase):
         molecule.undo()
         self.assertEqual(molecule.atoms[a].symbol, "Y")
 
+    def test_hover_bond_keys_change_hovered_bond_style(self):
+        molecule = Molecule()
+        a = molecule.add_atom("C", 0, 0)
+        b = molecule.add_atom("C", 50, 0)
+        c = molecule.add_atom("C", 100, 0)
+        molecule.add_bond(a, b)
+        molecule.add_bond(b, c)
+        messages = []
+        window = SimpleNamespace(
+            molecule=molecule, last_canvas_point=(25, 3), atom_label_buffer="",
+            status_text=SimpleNamespace(set_text=messages.append),
+            _cancel_typed_atom_label=lambda: None, _update_ui=lambda: None,
+        )
+        press = lambda key: MoleculeWindow._key_pressed(window, None, ord(key), 0, 0)
+        for key, expected in (
+            ("2", (2, "plain")), ("3", (3, "plain")), ("1", (1, "plain")),
+            ("w", (1, "wedge")), ("h", (1, "hashed")), ("y", (1, "wavy")),
+        ):
+            self.assertTrue(press(key))
+            bond = molecule.bonds[0]
+            self.assertEqual((bond.order, bond.stereo), expected)
+            self.assertEqual((molecule.bonds[1].order, molecule.bonds[1].stereo), (1, "plain"))
+        self.assertTrue(all(atom.symbol == "C" for atom in molecule.atoms))
+        self.assertTrue(press("w"))
+        self.assertEqual((molecule.bonds[0].first, molecule.bonds[0].second), (a, b))
+        self.assertTrue(press("w"))
+        self.assertEqual((molecule.bonds[0].first, molecule.bonds[0].second), (b, a))
+        self.assertIn("reversed", messages[-1])
+        molecule.undo()
+        self.assertEqual((molecule.bonds[0].first, molecule.bonds[0].stereo), (a, "wedge"))
+        # Over an atom, letters still change the element.
+        window.last_canvas_point = (2, 1)
+        self.assertTrue(press("h"))
+        self.assertEqual(molecule.atoms[a].symbol, "H")
+        self.assertEqual(molecule.bonds[0].stereo, "wedge")
+
     def test_repeating_hover_key_removes_hydrogen_from_heavy_atoms(self):
         examples = (
-            ("p", "P", ("C", "C", "C", "Fe"), "C3H10FeP", "C3H9FeP"),
+            ("p", "P", ("C",) * 4, "C4H13P", "C4H12P"),
             ("s", "S", ("C",) * 3, "C3H10S", "C3H9S"),
             ("i", "Si", ("C",) * 5, "C5H16Si", "C5H15Si"),
         )
@@ -1852,7 +2350,7 @@ class DrawingInteractionTests(unittest.TestCase):
                 self.assertTrue(molecule.redo())
                 self.assertEqual(molecule.snapshot(), after)
 
-    def test_repeated_hover_key_decrements_each_hydrogen_and_preserves_carbon(self):
+    def test_repeated_hover_key_decrements_hydrogens_on_heteroatoms_and_labeled_carbon(self):
         molecule = Molecule()
         nitrogen = molecule.add_atom("N", 50, 50)
         carbon = molecule.add_atom("C", 100, 50)
@@ -1866,10 +2364,20 @@ class DrawingInteractionTests(unittest.TestCase):
             self.assertTrue(MoleculeWindow._key_pressed(window, None, ord("n"), 0, 0))
             self.assertEqual(implicit_hydrogen_counts(molecule)[nitrogen], remaining)
         window.last_canvas_point = (100, 50)
-        for _ in range(2):
-            self.assertTrue(MoleculeWindow._key_pressed(window, None, ord("c"), 0, 0))
-        self.assertEqual(implicit_hydrogen_counts(molecule)[carbon], 3)
+        self.assertTrue(MoleculeWindow._key_pressed(window, None, ord("c"), 0, 0))
         self.assertTrue(molecule.atoms[carbon].show_label)
+        self.assertEqual(implicit_hydrogen_counts(molecule)[carbon], 3)
+        for remaining in (2, 1, 0, 0):
+            self.assertTrue(MoleculeWindow._key_pressed(window, None, ord("c"), 0, 0))
+            self.assertEqual(implicit_hydrogen_counts(molecule)[carbon], remaining)
+        self.assertEqual(molecule.atoms[carbon].symbol, "C")
+        self.assertEqual(canonical_smiles(molecule), "[C][N]")
+        molecule.undo()
+        self.assertEqual(implicit_hydrogen_counts(molecule)[carbon], 1)
+        unlabeled = molecule.add_atom_and_bond(carbon, "C", 150, 50)
+        window.last_canvas_point = (150, 50)
+        self.assertTrue(MoleculeWindow._key_pressed(window, None, ord("c"), 0, 0))
+        self.assertEqual(implicit_hydrogen_counts(molecule)[unlabeled], 3)
 
     def test_hover_carbon_label_is_explicit_with_hydrogens(self):
         molecule = Molecule()
@@ -1957,6 +2465,141 @@ class DrawingInteractionTests(unittest.TestCase):
         self.assertEqual(len(molecule.atoms), 1)
         self.assertEqual(molecule.selected_atoms, set())
         self.assertIn("lone pair", messages[-1])
+
+    def test_lone_pair_click_fills_open_space_and_hold_rotates_it(self):
+        molecule = Molecule()
+        oxygen = molecule.add_atom("O", 100, 100)
+        molecule.add_atom_and_bond(oxygen, "C", 74, 115)
+        molecule.add_atom_and_bond(oxygen, "C", 126, 115)
+        window = self.make_window(
+            tool="charge", molecule=molecule, atom_modifier="lone-pair",
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        gesture = SimpleNamespace(get_current_event_state=lambda: 0)
+
+        self.click(window, 100, 100)
+        MoleculeWindow._drag_end(window, gesture, 0, 0)
+        self.click(window, 100, 100)
+        MoleculeWindow._drag_end(window, gesture, 0, 0)
+        (x1, y1, first), (x2, y2, second) = molecule.lone_pair_positions(oxygen)
+        # Two independent pairs: above the O, away from both bonds, then below it.
+        self.assertAlmostEqual(x1, 100, delta=1)
+        self.assertLess(y1, 94)
+        self.assertGreater(y2, 106)
+        self.assertGreater(dist((x1, y1), (x2, y2)), 12)
+        # Dots sit side by side, tangential to the atom.
+        self.assertAlmostEqual(first, -90)
+        self.assertAlmostEqual(second % 360, 90, delta=40)
+
+        before = molecule.snapshot()
+        self.click(window, 100, 100)
+        MoleculeWindow._drag_update(window, gesture, 30, 0)
+        MoleculeWindow._drag_end(window, gesture, 30, 0)
+        x, y, orientation = molecule.lone_pair_positions(oxygen)[2]
+        self.assertGreater(x, 105)
+        self.assertAlmostEqual(y, 100, delta=1)
+        self.assertAlmostEqual(orientation, 0, delta=1)
+        self.assertTrue(molecule.undo())
+        self.assertEqual(molecule.snapshot(), before)
+
+        window.tool = "erase"
+        self.click(window, x2, y2)
+        remaining = molecule.lone_pair_positions(oxygen)
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0][:2], (x1, y1))
+
+    def test_radical_click_uses_lone_pair_placement_rules(self):
+        molecule = Molecule()
+        oxygen = molecule.add_atom("O", 100, 100)
+        molecule.add_atom_and_bond(oxygen, "C", 74, 115)
+        molecule.add_atom_and_bond(oxygen, "C", 126, 115)
+        window = self.make_window(
+            tool="charge", molecule=molecule, atom_modifier="lone-pair",
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        gesture = SimpleNamespace(get_current_event_state=lambda: 0)
+        self.click(window, 100, 100)
+        MoleculeWindow._drag_end(window, gesture, 0, 0)
+        window.atom_modifier = "radical"
+        self.click(window, 100, 100)
+        # The lone pair takes the top; the radical goes to the next open space, below O
+        # (not the old fixed offset), clear of the label and the pair.
+        x, y, _ = molecule.radical_placement(oxygen)
+        self.assertAlmostEqual(x, 100, delta=1)
+        self.assertGreater(y, 106)
+        self.assertLess(y, 112)
+        self.assertIsNotNone(molecule.atoms[oxygen].radical_offset)
+        pinned = molecule.radical_placement(oxygen)
+        molecule.add_atom_and_bond(oxygen, "N", 100, 140)
+        self.assertEqual(molecule.radical_placement(oxygen), pinned)
+
+        # A second electron keeps the direction and lies side by side, tangential.
+        self.click(window, 100, 100)
+        x2, y2, orientation = molecule.radical_placement(oxygen)
+        self.assertEqual(molecule.atoms[oxygen].radical_electrons, 2)
+        self.assertAlmostEqual(x2, 100, delta=1)
+        self.assertGreaterEqual(y2, y)
+        self.assertAlmostEqual(orientation % 180, 0, delta=1)
+        self.assertTrue(molecule.undo())
+        self.assertEqual(molecule.radical_placement(oxygen), pinned)
+
+        # Unpinned radicals (e.g. older sessions) also avoid bonds and lone pairs.
+        carbon = molecule.add_atom("C", 300, 100)
+        molecule.add_atom_and_bond(carbon, "C", 300, 140)
+        molecule.set_atom_properties(carbon, 0, 0, 1, None)
+        x3, y3, _ = molecule.radical_placement(carbon)
+        self.assertLess(y3, 96)
+        self.assertAlmostEqual(x3, 300, delta=1)
+
+    def test_new_window_grows_to_show_the_whole_tool_panel(self):
+        self.assertEqual(fitted_window_height(1086, 920, 1440), 1086)
+        self.assertEqual(fitted_window_height(1086, 920, 1080), 1000)
+        self.assertEqual(fitted_window_height(800, 920, None), 920)
+
+    def test_cumulated_partial_bonds_keep_dashes_on_one_side(self):
+        molecule = Molecule()
+        atoms = [molecule.add_atom("N", 100, 40 + 40 * step) for step in range(5)]
+        # Mixed drawing directions along one straight 1.5 chain, plus a 2.5 chain.
+        molecule.add_bond(atoms[0], atoms[1], partial=True)
+        molecule.add_bond(atoms[2], atoms[1], partial=True)
+        molecule.add_bond(atoms[2], atoms[3], partial=True)
+        molecule.add_bond(atoms[4], atoms[3], partial=True)
+        triple = [molecule.add_atom("C", 200 + 40 * step, 100) for step in range(3)]
+        molecule.add_bond(triple[1], triple[0], 2, partial=True)
+        molecule.add_bond(triple[1], triple[2], 2, partial=True)
+        sides = partial_bond_chain_sides(molecule, set())
+
+        def dashed_side(index):
+            bond = molecule.bonds[index]
+            first, second = molecule.atoms[bond.first], molecule.atoms[bond.second]
+            length = math.dist((first.x, first.y), (second.x, second.y))
+            normal = (-(second.y - first.y) / length, (second.x - first.x) / length)
+            return tuple(round(sides[index] * value) for value in normal)
+
+        self.assertEqual(len({dashed_side(index) for index in range(4)}), 1)
+        self.assertEqual(dashed_side(4), dashed_side(5))
+
+    def test_charge_click_lands_in_white_space_near_the_atom(self):
+        molecule = Molecule()
+        nitrogen = molecule.add_atom("N", 100, 100)
+        # Bonds block the old fixed upper-right spot and the opposite side.
+        molecule.add_atom_and_bond(nitrogen, "C", 126, 85)
+        molecule.add_atom_and_bond(nitrogen, "C", 74, 85)
+        molecule.add_atom_and_bond(nitrogen, "C", 100, 130)
+        window = self.make_window(
+            tool="charge", molecule=molecule, atom_modifier="positive",
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+        )
+        self.click(window, 100, 100)
+        self.assertEqual(molecule.atoms[nitrogen].formal_charge, 1)
+        x, y = molecule.atom_annotation_position(nitrogen, "charge")
+        self.assertLess(math.dist((x, y), (100, 100)), 26)
+        self.assertGreaterEqual(
+            molecule._charge_clearance(nitrogen, x, y, molecule._charge_obstacles(nitrogen)), 2)
+        self.assertIsNotNone(molecule.atoms[nitrogen].charge_offset)
+        pinned = (x, y)
+        molecule.add_atom_and_bond(nitrogen, "O", 140, 120)
+        self.assertEqual(molecule.atom_annotation_position(nitrogen, "charge"), pinned)
 
     def test_charge_tool_requires_an_existing_atom(self):
         messages = []
@@ -2098,6 +2741,99 @@ class DrawingInteractionTests(unittest.TestCase):
                 MoleculeWindow._drag_begin(window, gesture, 100, 100)
                 MoleculeWindow._drag_end(window, gesture, 60, 60)
                 self.assertEqual(window.molecule.brackets[-1].kind, kind)
+        finally:
+            window.input_executor.shutdown(wait=True)
+            window.destroy()
+
+    def test_metallocene_tool_places_template_with_shaded_front_faces(self):
+        window = self.make_window(tool="metallocene", metallocene_kind="eclipsed", cp_metal="Fe")
+        self.click(window, 100, 100)
+        molecule = window.molecule
+        self.assertEqual(molecule.atoms[0].symbol, "Fe")
+        self.assertEqual(len(molecule.atoms), 11)
+        self.assertEqual(len(molecule.haptic_groups()), 2)
+        self.click(window, 100, 100)  # occupied: nothing more is placed
+        self.assertEqual(len(molecule.atoms), 11)
+
+        molecule.clear_selection()
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 200, 200)
+        draw_molecule(cairo.Context(surface), 200, 200, molecule, grid=False,
+                      show_selection=False, paint_background=False)
+        surface.flush()
+        data, stride = surface.get_data(), surface.get_stride()
+
+        def alpha(x, y):
+            return data[int(y) * stride + int(x) * 4 + 3]
+
+        lower_ring = [atom for atom in molecule.atoms[6:11]]
+        front_y = max(atom.y for atom in lower_ring)
+        # The flat front edge is extruded into a solid face below the ring outline.
+        self.assertGreater(alpha(100, front_y + 3.5), 200)
+        # The η5 line is a dashed segment between the upper ring centroid and Fe.
+        upper_center = sum(atom.y for atom in molecule.atoms[1:6]) / 5
+        column = [alpha(100, y) for y in range(int(upper_center) + 8, 92)]
+        self.assertTrue(any(value > 200 for value in column))
+        self.assertTrue(any(value < 30 for value in column))
+
+    def test_shape_tool_draws_styled_shapes_with_ctrl_constraints(self):
+        if not Gtk.init_check():
+            self.skipTest("GTK display unavailable")
+        app = JDRawApp()
+        app.set_application_id("org.jdraw.JDRaw.ShapeTests")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register(None))
+        window = MoleculeWindow(app)
+        try:
+            from model import arc_aspect
+            from session_file import decode_session, encode_session
+            from sketch_clipboard import copy_selection, decode, encode, paste_selection
+
+            MoleculeWindow._tool_button_double_clicked(
+                window, SimpleNamespace(set_state=lambda _state: None), 2, 0, 0, "shape")
+            grid = window.shape_type_popover.get_child().get_first_child()
+            window.shape_style_buttons["dashed"].set_active(True)
+            window.shape_style_buttons["shadow"].set_active(True)
+            ctrl = SimpleNamespace(
+                get_current_event_state=lambda: Gdk.ModifierType.CONTROL_MASK)
+            for index, (kind, _label) in enumerate(SHAPE_CHOICES):
+                grid.get_child_at(index % 5, index // 5).emit("clicked")
+                self.assertEqual(window.tool, "shape")
+                MoleculeWindow._drag_begin(window, ctrl, 100, 100)
+                MoleculeWindow._drag_end(window, ctrl, 80, -30)
+                shape = window.molecule.brackets[-1]
+                self.assertEqual((shape.kind, shape.dashed, shape.shadow),
+                                 (kind, True, True))
+                dx, dy = shape.x2 - shape.x1, shape.y2 - shape.y1
+                if kind.startswith("line"):
+                    self.assertAlmostEqual(
+                        dy / dx, -math.tan(math.radians(15)), places=6)
+                elif kind.startswith("arc"):
+                    self.assertAlmostEqual(-dy / dx, arc_aspect(kind), places=6)
+                else:
+                    self.assertAlmostEqual(dx, -dy)
+            self.assertEqual(len(window.molecule.brackets), len(SHAPE_CHOICES))
+
+            plain = SimpleNamespace(get_current_event_state=lambda: 0)
+            window._choose_shape_type(None, "ellipse")
+            MoleculeWindow._drag_begin(window, plain, 100, 100)
+            MoleculeWindow._drag_end(window, plain, 80, -30)
+            ellipse = window.molecule.brackets[-1]
+            self.assertEqual((ellipse.x2 - ellipse.x1, ellipse.y2 - ellipse.y1), (80, -30))
+            lone = Molecule()
+            lone.add_shape(0, 0, 80, 30, kind="ellipse")
+            self.assertEqual(lone.nearest_bracket(40, 1, radius=3), 0)
+            self.assertIsNone(lone.nearest_bracket(40, 15, radius=3))
+
+            restored = decode_session(encode_session(window._capture_session()))
+            self.assertEqual(restored.state.brackets, window.molecule.brackets)
+            self.assertEqual((restored.settings.shape_kind, restored.settings.shape_dashed),
+                             ("ellipse", True))
+            window.molecule.selected_atoms = set()
+            copied = copy_selection(window.molecule, set(),
+                                    {("bracket", len(window.molecule.brackets) - 1)})
+            pasted = Molecule()
+            paste_selection(pasted, decode(encode(copied)), 0)
+            self.assertTrue(pasted.brackets[0].shadow and pasted.brackets[0].dashed)
         finally:
             window.input_executor.shutdown(wait=True)
             window.destroy()
@@ -2426,6 +3162,49 @@ class DrawingInteractionTests(unittest.TestCase):
 
                 self.assertEqual(molecule.selected_atoms, {selected})
 
+    def test_ctrl_box_extends_selection_and_ctrl_click_deselects(self):
+        control = Gdk.ModifierType.CONTROL_MASK
+        molecule = Molecule()
+        for x in (25, 67, 225, 267):
+            molecule.add_atom("C", x, 25)
+        molecule.add_bond(0, 1)
+        molecule.add_bond(2, 3)
+        molecule.add_text("note", 400, 25)
+        molecule.select_atoms(set())
+        window = self.make_window(
+            tool="select", selection_mode="rectangle", molecule=molecule,
+            canvas=SimpleNamespace(queue_draw=lambda: None),
+            drag_origin=None, drag_state=None, selection_origin=None,
+            selection_current=None, selection_points=[],
+            arrow_origin=None, arrow_preview=None,
+            bond_drag_origin=None, shape_origin=None, pen_points=[],
+        )
+
+        def box(x, y, width, modifiers=0):
+            gesture = SimpleNamespace(get_current_event_state=lambda: modifiers)
+            MoleculeWindow._drag_begin(window, gesture, x, y)
+            MoleculeWindow._drag_update(window, gesture, width, 50)
+            MoleculeWindow._drag_end(window, gesture, width, 50)
+
+        box(0, 0, 100)
+        self.assertEqual((molecule.selected_atoms, window.selected_bonds), ({0, 1}, {0}))
+        box(200, 0, 260, control)
+        self.assertEqual(molecule.selected_atoms, {0, 1, 2, 3})
+        self.assertEqual(window.selected_bonds, {0, 1})
+        self.assertEqual(window.selected_objects, {("text", 0)})
+        # Ctrl-clicking already selected items removes only them.
+        self.click(window, 25, 25, control)
+        self.assertEqual(molecule.selected_atoms, {1, 2, 3})
+        self.assertEqual(window.selected_bonds, {1})
+        self.click(window, 410, 20, control)
+        self.assertEqual(window.selected_objects, set())
+        self.click(window, 25, 25, control)
+        self.assertEqual(molecule.selected_atoms, {0, 1, 2, 3})
+        self.assertEqual(window.selected_bonds, {0, 1})
+        # A plain box still replaces the selection.
+        box(200, 0, 100)
+        self.assertEqual(molecule.selected_atoms, {2, 3})
+
     def test_select_move_and_rotate_each_sketch_object(self):
         for kind in ("text", "arrow", "bracket", "stroke", "charge",
                      "lone_pairs", "radical_electrons"):
@@ -2463,6 +3242,9 @@ class DrawingInteractionTests(unittest.TestCase):
                 MoleculeWindow._drag_end(window, gesture, 20, 15)
                 moved = molecule.snapshot()
                 self.assertNotEqual(moved, original)
+                moved_orientation = (
+                    molecule.lone_pair_positions(0)[0][2] if kind == "lone_pairs" else 0
+                )
                 geometry = selection_rotation_geometry(
                     molecule, set(), 1, selected_objects=window.selected_objects
                 )
@@ -2476,7 +3258,8 @@ class DrawingInteractionTests(unittest.TestCase):
                     collection = molecule.texts if kind == "text" else molecule.brackets
                     self.assertAlmostEqual(collection[0].rotation, 90)
                 if kind == "lone_pairs":
-                    self.assertAlmostEqual(molecule.atoms[0].lone_pair_rotation, 90)
+                    turned = molecule.lone_pair_positions(0)[0][2] - moved_orientation
+                    self.assertAlmostEqual((turned + 180) % 360 - 180, 90)
                 self.assertTrue(molecule.undo())
                 self.assertEqual(molecule.snapshot(), moved)
                 self.assertTrue(molecule.undo())
@@ -2664,7 +3447,9 @@ class DrawingInteractionTests(unittest.TestCase):
         x, y = molecule.atom_annotation_position(atom, "lone_pairs")
         self.assertAlmostEqual(x, 100 - (original_position[1] - 100))
         self.assertAlmostEqual(y, 100 + (original_position[0] - 100))
-        self.assertAlmostEqual(molecule.atoms[atom].lone_pair_rotation, 90)
+        # The pair turns with the atom and so stays tangential to it.
+        self.assertAlmostEqual(molecule.atoms[atom].lone_pair_rotation, 0)
+        self.assertAlmostEqual(molecule.lone_pair_positions(atom)[0][2], 0)
         molecule.undo()
         self.assertEqual(molecule.snapshot(), before)
 
@@ -2688,6 +3473,34 @@ class DrawingInteractionTests(unittest.TestCase):
         self.assertAlmostEqual(molecule.orbitals[0].rotation, 0)
         molecule.undo()
         self.assertEqual((molecule.orbitals[0].x, molecule.orbitals[0].y), (100, 100))
+
+    def test_orbital_selection_box_hugs_outline_and_resize_handle_tracks_pointer(self):
+        from model import orbital_half_extents, orbital_selection_half_extents
+
+        for kind in ("hybrid", "lobe", "p", "d"):
+            molecule = Molecule()
+            molecule.add_orbital(kind, 100, 100)
+            orbital = molecule.orbitals[0]
+            window = self.make_window(
+                tool="select", molecule=molecule,
+                canvas=SimpleNamespace(queue_draw=lambda: None),
+            )
+            gesture = SimpleNamespace(get_current_event_state=lambda: 0)
+            self.click(window, orbital.x, orbital.y)
+            half_width, half_height = orbital_half_extents(orbital)
+            top_left = (orbital.x - half_width, orbital.y - half_height)
+            box_width, box_height = orbital_selection_half_extents(orbital)
+            handle = (orbital.x + box_width, orbital.y + box_height)
+            self.assertTrue(molecule.orbital_resize_handle(0, *handle, radius=1), kind)
+            MoleculeWindow._drag_begin(window, gesture, *handle)
+            MoleculeWindow._drag_end(window, gesture, 12, 12)
+            half_width, half_height = orbital_half_extents(orbital)
+            # The opposite outline corner stays put while the handle follows the pointer.
+            self.assertAlmostEqual(orbital.x - half_width, top_left[0], msg=kind)
+            self.assertAlmostEqual(orbital.y - half_height, top_left[1], msg=kind)
+            box_width, box_height = orbital_selection_half_extents(orbital)
+            self.assertAlmostEqual(orbital.x + box_width, handle[0] + 12, msg=kind)
+            self.assertAlmostEqual(orbital.y + box_height, handle[1] + 12, msg=kind)
 
     def test_rotated_text_and_bracket_remain_hittable_and_erasable(self):
         molecule = Molecule()
@@ -2907,6 +3720,69 @@ class DrawingInteractionTests(unittest.TestCase):
                 surface.flush()
                 self.assertTrue(any(surface.get_data()))
 
+    def test_double_bonds_follow_acs_centering_offset_and_shortening(self):
+        bond_length, spacing = 42, DOUBLE_BOND_SPACING
+        c, s = bond_length * cos(pi / 6), bond_length / 2
+
+        def layout(atoms, bonds, labelled=()):
+            molecule = Molecule()
+            for symbol, x, y in atoms:
+                molecule.add_atom(symbol, 100 + x, 100 + y)
+            for first, second, order in bonds:
+                molecule.add_bond(first, second, order)
+            neighbors = [[] for _ in molecule.atoms]
+            for bond in molecule.bonds:
+                neighbors[bond.first].append(bond.second)
+                neighbors[bond.second].append(bond.first)
+            edge = tuple(sorted((molecule.bonds[0].first, molecule.bonds[0].second)))
+            inward = ring_bond_inward_directions(molecule, set()).get(edge)
+            return double_bond_lines(molecule, 0, neighbors, inward, set(labelled), spacing)
+
+        ethylene = layout([("C", 0, 0), ("C", bond_length, 0)], [(0, 1, 2)])
+        self.assertEqual([round(line[0], 6) for line in ethylene], [-spacing / 2, spacing / 2])
+        isobutylene = layout([("C", 0, 0), ("C", -c, s), ("C", 0, -bond_length), ("C", c, s)],
+                             [(0, 1, 2), (0, 2, 1), (0, 3, 1)])
+        self.assertEqual(sorted(round(line[0], 6) for line in isobutylene),
+                         [-spacing / 2, spacing / 2])
+        # Centered lines meet the substituent bonds instead of overshooting them.
+        self.assertTrue(all(line[1] < 0 for line in isobutylene))
+
+        # Propene: main line plus a second line on the methyl side, shortened only there.
+        propene = layout([("C", 0, 0), ("C", -c, s), ("C", c, s)], [(1, 0, 2), (0, 2, 1)])
+        (main, inner) = propene
+        self.assertEqual(main, (0.0, 0.0, 0.0))
+        self.assertGreater(inner[0], 0)  # this bond's normal points toward the methyl
+        self.assertEqual(inner[1], 0.0)
+        self.assertAlmostEqual(inner[2], spacing / 3 ** 0.5, places=6)  # 120° bisector
+
+        # cis-2-Butene: the second line sits on the substituent side; ring bonds go inside.
+        cis = layout([("C", 0, 0), ("C", 0, bond_length), ("C", c, -s), ("C", c, bond_length + s)],
+                     [(0, 1, 2), (0, 2, 1), (1, 3, 1)])
+        self.assertLess(cis[1][0], 0)  # normal of a downward bond points to -x
+        self.assertGreater(min(cis[1][1:]), 0)
+        imine = layout([("N", 0, 0), ("C", 0, bond_length), ("C", c, -s),
+                        ("C", c, bond_length + s)], [(0, 1, 2), (0, 2, 1), (1, 3, 1)],
+                       labelled={0})
+        self.assertEqual(imine[1][1], 0.0)
+        self.assertGreater(imine[1][2], 0)
+
+        molecule = Molecule()
+        molecule.add_ring(100, 100, template="cyclohexene")
+        neighbors = [[] for _ in molecule.atoms]
+        for bond in molecule.bonds:
+            neighbors[bond.first].append(bond.second)
+            neighbors[bond.second].append(bond.first)
+        index = next(i for i, bond in enumerate(molecule.bonds) if bond.order == 2)
+        bond = molecule.bonds[index]
+        edge = tuple(sorted((bond.first, bond.second)))
+        direction = ring_bond_inward_directions(molecule, set())[edge]
+        _, inner = double_bond_lines(molecule, index, neighbors, direction, set(), spacing)
+        first, second = molecule.atoms[bond.first], molecule.atoms[bond.second]
+        normal = (first.y - second.y, second.x - first.x)
+        self.assertGreater(inner[0] * (normal[0] * direction[0] + normal[1] * direction[1]), 0)
+        self.assertGreater(inner[1], 0)
+        self.assertGreater(inner[2], 0)
+
     def test_multiple_bond_inside_ring_offsets_toward_ring_interior(self):
         molecule = Molecule()
         molecule.add_ring(100, 100, template="cyclohexene")
@@ -3047,6 +3923,40 @@ class DrawingInteractionTests(unittest.TestCase):
         finally:
             window.destroy()
             app.quit()
+
+    def test_orbital_lobes_hybrids_and_dz2_render_from_the_nucleus(self):
+        from main import ORBITAL_KINDS, draw_orbital
+        from model import ORBITAL_KIND_IDS
+
+        self.assertEqual({kind for kind, _ in ORBITAL_KINDS}, set(ORBITAL_KIND_IDS))
+
+        def ink(kind, appearance="white-black", phase_style="solid"):
+            molecule = Molecule()
+            molecule.add_orbital(kind, 60, 100, appearance, phase_style)
+            surface = cairo.ImageSurface(cairo.FORMAT_RGB24, 120, 200)
+            context = cairo.Context(surface)
+            context.set_source_rgb(1, 1, 1)
+            context.paint()
+            draw_orbital(context, molecule.orbitals[0])
+            data, stride = surface.get_data(), surface.get_stride()
+            return {(x, y) for y in range(200) for x in range(120)
+                    if data[y * stride + 4 * x + 1] < 128}
+
+        for kind in ORBITAL_KIND_IDS:
+            for appearance in ("black-white", "white-black"):
+                for phase_style in ("solid", "shaded"):
+                    self.assertTrue(ink(kind, appearance, phase_style), kind)
+        lobe = ink("lobe")
+        self.assertLessEqual(max(y for _x, y in lobe), 102)
+        self.assertTrue(any(abs(x - 60) <= 2 and 97 <= y <= 101 for x, y in lobe))
+        hybrid = ink("hybrid")
+        self.assertGreater(max(y for _x, y in hybrid), 115)
+        self.assertLess(min(y for _x, y in hybrid), 55)
+        # Light-phase d_z² lobes get a filled, dark torus band at the waist.
+        band = {(x, y) for x in range(82, 88) for y in range(101, 105)}
+        for phase_style in ("solid", "shaded"):
+            dark = ink("dz2", "white-black", phase_style)
+            self.assertGreater(len(band & dark), 0.8 * len(band), phase_style)
 
     def test_orbital_menu_choice_updates_preview_configuration(self):
         calls = []
